@@ -19,6 +19,7 @@ from vllm_ascend.attention.abstract import DSAAttentionImpl
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, split_decodes_and_prefills
+from vllm_ascend.compilation.breakable_acl_graph import eager_break_during_capture
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.parallel_state import get_otp_group
@@ -36,6 +37,14 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 
+# Pseudo-quantization helpers for DSA attention inputs (experimental).
+from vllm_ascend.attention.pseudo_quant import (
+    pseudo_quantize_fp4_per_block,
+    pseudo_quantize_hif8_per_tensor_fixed_scale,
+)
+from vllm_ascend.attention.kv_quant_sparse_attn_sharedkv_reference import kv_quant_sparse_attn_sharedkv_pytorch
+from vllm.logger import logger
+
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -50,6 +59,140 @@ BUILD_METADATA_STEP_PREFILL = 0
 BUILD_METADATA_STEP_DECODE = 1
 
 _DSV4_DSA_OVERLAP_STREAM = None
+
+# DEBUG: one-shot log so the triton-vs-ascend-c dispatch decision is recorded
+# once per (compress_ratio, path) per process (avoids flooding every decode step).
+_DSA_TRITON_DECODE_LOGGED: set = set()
+
+
+def _use_triton_decode() -> bool:
+    """Return whether the experimental Triton decode path is enabled."""
+    from vllm_ascend import envs
+
+    return envs.VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE
+
+
+def _triton_decode_c4(**kwargs):
+    """Lazy entry to the triton decode kernel (avoids loading triton on
+    the default ascend-c path). Handles all compress_ratios."""
+    from vllm_ascend.attention.dsa_triton_decode import triton_decode_dsa
+
+    return triton_decode_dsa(**kwargs)
+
+
+def _dsa_triton_decode(
+    q,
+    ori_kv,
+    ori_block_table,
+    seqused_kv,
+    sinks,
+    softmax_scale,
+    compress_ratio,
+    cmp_kv=None,
+    cmp_block_table=None,
+    cmp_sparse_indices=None,
+    ori_block_size: int = 128,
+    cmp_block_size: int = 128,
+    ori_window_size: int = 128,
+    max_model_len: int = 0,
+    **kwargs,
+):
+    """Route DSA decode attention through the from-scratch Triton kernel
+    (vllm_ascend.attention.kv_quant_sparse_attn_triton), a port of
+    kv_quant_sparse_attn_sharedkv_reference with in-kernel fp8 dequant.
+
+    Enabled via additional_config.enable_dsa_triton_decode=true (mirrors
+    enable_qkv_pseudo_quant). Drop-in for the kv_quant_sparse_attn_sharedkv_pytorch
+    reference call site in _forward_decode.
+    """
+    from vllm_ascend.attention.kv_quant_sparse_attn_triton import (
+        kv_quant_sparse_attn_triton_decode,
+    )
+
+    num_seqs = seqused_kv.shape[0]
+    tokens_per_seq = q.shape[0] // num_seqs
+    if cmp_sparse_indices is not None:
+        logger.info_once(
+            "[DSA-TRITON] cmp_sparse_indices orig shape=%s dtype=%s",
+            tuple(cmp_sparse_indices.shape), cmp_sparse_indices.dtype,
+        )
+        # IndexCache returns cmp indices as [T, 1, K]; collapse to the 2D [T, K]
+        # the kernel indexes with q_tok * TOPK + k.
+        if cmp_sparse_indices.dim() > 2:
+            cmp_sparse_indices = cmp_sparse_indices.reshape(cmp_sparse_indices.shape[0], -1)
+    max_cmp_tokens = max(max_model_len // 128, 1) if compress_ratio == 128 else 0
+    return kv_quant_sparse_attn_triton_decode(
+        q=q,
+        ori_kv=ori_kv,
+        ori_block_table=ori_block_table,
+        seqused_kv=seqused_kv,
+        sinks=sinks,
+        softmax_scale=softmax_scale,
+        cmp_ratio=compress_ratio,
+        cmp_kv=cmp_kv,
+        cmp_block_table=cmp_block_table,
+        cmp_sparse_indices=cmp_sparse_indices,
+        ori_block_size=ori_block_size,
+        cmp_block_size=cmp_block_size,
+        ori_window_size=ori_window_size,
+        tokens_per_seq=tokens_per_seq,
+        max_cmp_tokens=max_cmp_tokens,
+    )
+
+
+def _dsa_triton_prefill(
+    q,
+    ori_kv,
+    ori_block_table,
+    cu_seqlens_q,
+    seqused_kv,
+    sinks,
+    softmax_scale,
+    compress_ratio,
+    cmp_kv=None,
+    cmp_block_table=None,
+    cmp_sparse_indices=None,
+    ori_block_size: int = 128,
+    cmp_block_size: int = 128,
+    ori_window_size: int = 128,
+    max_model_len: int = 0,
+    **kwargs,
+):
+    """Route DSA PREFILL attention through the from-scratch Triton kernel
+    (vllm_ascend.attention.kv_quant_sparse_attn_triton), prefill variant.
+
+    Enabled via additional_config.enable_dsa_triton_prefill=true. Drop-in for
+    the kv_quant_sparse_attn_sharedkv_pytorch reference call site in
+    _forward_prefill. Handles variable-length prefill (cu_seqlens_q) and all
+    compress_ratios, with two-pass global HiF8 on exp scores.
+    """
+    from vllm_ascend.attention.kv_quant_sparse_attn_triton import (
+        kv_quant_sparse_attn_triton_prefill,
+    )
+
+    if cmp_sparse_indices is not None:
+        logger.info_once(
+            "[DSA-TRITON-PREFILL] cmp_sparse_indices orig shape=%s dtype=%s",
+            tuple(cmp_sparse_indices.shape), cmp_sparse_indices.dtype,
+        )
+    max_cmp_tokens = max(max_model_len // 128, 1) if compress_ratio == 128 else 0
+    return kv_quant_sparse_attn_triton_prefill(
+        q=q,
+        ori_kv=ori_kv,
+        ori_block_table=ori_block_table,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_kv=seqused_kv,
+        sinks=sinks,
+        softmax_scale=softmax_scale,
+        cmp_ratio=compress_ratio,
+        cmp_kv=cmp_kv,
+        cmp_block_table=cmp_block_table,
+        cmp_sparse_indices=cmp_sparse_indices,
+        ori_block_size=ori_block_size,
+        cmp_block_size=cmp_block_size,
+        ori_window_size=ori_window_size,
+        max_cmp_tokens=max_cmp_tokens,
+    )
 
 
 def dsv4_dsa_overlap_stream() -> torch.npu.Stream:
@@ -1411,6 +1554,31 @@ class AscendDSAImpl(DSAAttentionImpl):
 
         ascend_config = get_ascend_config()
         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
+        # Experimental pseudo-quantization of q/kv before DSA attention.
+        # Enabled via additional_config.enable_qkv_pseudo_quant=true.
+        self.enable_qkv_pseudo_quant = bool(
+            getattr(ascend_config, "enable_qkv_pseudo_quant", False)
+        )
+        self.enable_qkv_pseudo_quant_c128 = bool(
+            getattr(ascend_config, "enable_qkv_pseudo_quant_c128", False)
+        )
+        self.kv_pseudo_quant_block_size = int(
+            getattr(ascend_config, "kv_pseudo_quant_block_size", 16)
+        )
+        # Route DSA decode attention through the Triton kernel
+        # (kv_quant_sparse_attn_triton) instead of the ascend-c op.
+        self.enable_dsa_triton_decode = bool(
+            getattr(ascend_config, "enable_dsa_triton_decode", False)
+        )
+        self.enable_dsa_triton_prefill = bool(
+            getattr(ascend_config, "enable_dsa_triton_prefill", False)
+        )
+        self.enable_dsa_triton_decode_c128 = bool(
+            getattr(ascend_config, "enable_dsa_triton_decode_c128", False)
+        )
+        self.enable_dsa_triton_prefill_c128 = bool(
+            getattr(ascend_config, "enable_dsa_triton_prefill_c128", False)
+        )
         self.vllm_config = get_current_vllm_config()
 
         # indexer param
@@ -1655,6 +1823,7 @@ class AscendDSAImpl(DSAAttentionImpl):
             output[...] = self.wo_b(o_proj_input)
         return output
 
+    @eager_break_during_capture
     def forward(  # type: ignore[override]
         self,
         layer_name,
@@ -1821,6 +1990,10 @@ class AscendDSAImpl(DSAAttentionImpl):
             rotary_mode="interleave",
             partial_slice=[self.nope_head_dim, self.head_dim],
         )
+        # # Experimental: pseudo-quantize Q before sparse attention. The output
+        # # remains bf16 so the existing attention kernel needs no change.
+        # if self.enable_qkv_pseudo_quant:
+        #     q = pseudo_quantize_hif8_per_token(q)
 
         return q, qr, qr_pertoken_scale
 
@@ -1932,6 +2105,16 @@ class AscendDSAImpl(DSAAttentionImpl):
             # swa exec kv
             DeviceOperator.dsa_kv_compress_scatter(swa_kv_cache, kv, swa_prefill_metadata.slot_mapping)
 
+        # Experimental: pseudo-quantize Q before sparse attention. The output
+        # remains bf16 so the existing attention kernel needs no change.
+        if (
+            self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
+        ) or (
+            self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
+        ):
+            logger.info_once(f"[prefill][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+            q = pseudo_quantize_hif8_per_tensor_fixed_scale(q, scale=8.0)
+
         attn_op = DeviceOperator.get_dsa_sparse_attn_op()
         extra_attn_kwargs: dict = DeviceOperator.get_dsa_sparse_attn_base_kwargs()
         DeviceOperator.add_dsa_sparse_attn_extra_kwargs(extra_attn_kwargs, cu_seqlens_ori_kv=actual_seq_lengths_query)
@@ -2037,6 +2220,17 @@ class AscendDSAImpl(DSAAttentionImpl):
             # A zero-row compressor output has no KV writes. Skip scatter
             # instead of passing None; A5 scatter dereferences x.view().
             if compressed_kv.shape[0] > 0:
+                # Experimental: pseudo-quantize compressed KV before writing it
+                # to the cache so later reads observe the quantized values.
+                if (
+                    self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
+                ) or (
+                    self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
+                ):
+                    logger.info_once(f"[prefill][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+                    compressed_kv = pseudo_quantize_fp4_per_block(
+                        compressed_kv, block_size=self.kv_pseudo_quant_block_size
+                    )
                 DeviceOperator.dsa_kv_compress_scatter(compress_kv_cache, compressed_kv, compress_slot_mapping)
 
             if self.multistream_dsv4_dsa_overlap and self.compress_ratio == 4 and not self.skip_topk:
@@ -2078,51 +2272,93 @@ class AscendDSAImpl(DSAAttentionImpl):
                 DeviceOperator.add_dsa_sparse_attn_extra_kwargs(
                     extra_attn_kwargs, cu_seqlens_cmp_kv=common_prefill_metadata.cu_c4_cmp_seqlen_list
                 )
-                attn_output = attn_op(
-                    q,
-                    ori_kv=swa_kv_cache,
-                    cmp_kv=compress_kv_cache,
-                    cmp_sparse_indices=compress_topk_idxs,
-                    ori_block_table=swa_prefill_metadata.block_table,
-                    cmp_block_table=compressor_prefill_metadata.block_table,
-                    cu_seqlens_q=actual_seq_lengths_query,
-                    seqused_kv=actual_seq_lengths_key,
-                    sinks=self.attn_sink,
-                    metadata=common_prefill_metadata.sas_metadata,
-                    softmax_scale=self.softmax_scale,
-                    cmp_ratio=self.compress_ratio,
-                    ori_mask_mode=4,
-                    cmp_mask_mode=3,
-                    ori_win_left=self.window_size - 1,
-                    ori_win_right=0,
-                    layout_q="TND",
-                    layout_kv="PA_ND",
-                    **extra_attn_kwargs,
-                )[0]
+                
+                if self.enable_dsa_triton_prefill:
+                    logger.info_once("enable_dsa_triton_prefill, compress_ratio = 4")
+                    return _dsa_triton_prefill(
+                        q=q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        cmp_sparse_indices=compress_topk_idxs,
+                        ori_block_table=swa_prefill_metadata.block_table,
+                        cmp_block_table=compressor_prefill_metadata.block_table,
+                        cu_seqlens_q=actual_seq_lengths_query,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        softmax_scale=self.softmax_scale,
+                        compress_ratio=self.compress_ratio,
+                        ori_block_size=swa_prefill_metadata.block_size,
+                        cmp_block_size=compressor_prefill_metadata.block_size,
+                        ori_window_size=self.window_size,
+                        max_model_len=self.vllm_config.model_config.max_model_len,
+                    )
+                else:
+                    # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
+                    attn_output = attn_op(
+                        q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        cmp_sparse_indices=compress_topk_idxs,
+                        ori_block_table=swa_prefill_metadata.block_table,
+                        cmp_block_table=compressor_prefill_metadata.block_table,
+                        cu_seqlens_q=actual_seq_lengths_query,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        metadata=common_prefill_metadata.sas_metadata,
+                        softmax_scale=self.softmax_scale,
+                        cmp_ratio=self.compress_ratio,
+                        ori_mask_mode=4,
+                        cmp_mask_mode=3,
+                        ori_win_left=self.window_size - 1,
+                        ori_win_right=0,
+                        layout_q="TND",
+                        layout_kv="PA_ND",
+                        **extra_attn_kwargs,
+                    )[0]
             else:
                 DeviceOperator.add_dsa_sparse_attn_extra_kwargs(
                     extra_attn_kwargs, cu_seqlens_cmp_kv=common_prefill_metadata.cu_c128_cmp_seqlen_list
                 )
-                attn_output = attn_op(
-                    q,
-                    ori_kv=swa_kv_cache,
-                    cmp_kv=compress_kv_cache,
-                    ori_block_table=swa_prefill_metadata.block_table,
-                    cmp_block_table=compressor_prefill_metadata.block_table,
-                    cu_seqlens_q=actual_seq_lengths_query,
-                    seqused_kv=actual_seq_lengths_key,
-                    sinks=self.attn_sink,
-                    metadata=common_prefill_metadata.sas_metadata,
-                    softmax_scale=self.softmax_scale,
-                    cmp_ratio=self.compress_ratio,
-                    ori_mask_mode=4,
-                    cmp_mask_mode=3,
-                    ori_win_left=self.window_size - 1,
-                    ori_win_right=0,
-                    layout_q="TND",
-                    layout_kv="PA_ND",
-                    **extra_attn_kwargs,
-                )[0]
+                if self.enable_dsa_triton_prefill_c128:
+                    logger.info_once("enable_dsa_triton_prefill_c128, compress_ratio = 128")
+                    return _dsa_triton_prefill(
+                        q=q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        ori_block_table=swa_prefill_metadata.block_table,
+                        cmp_block_table=compressor_prefill_metadata.block_table,
+                        cu_seqlens_q=actual_seq_lengths_query,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        softmax_scale=self.softmax_scale,
+                        compress_ratio=self.compress_ratio,
+                        ori_block_size=swa_prefill_metadata.block_size,
+                        cmp_block_size=compressor_prefill_metadata.block_size,
+                        ori_window_size=self.window_size,
+                        max_model_len=self.vllm_config.model_config.max_model_len,
+                    )
+                else:
+                    # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
+                    attn_output = attn_op(
+                        q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        ori_block_table=swa_prefill_metadata.block_table,
+                        cmp_block_table=compressor_prefill_metadata.block_table,
+                        cu_seqlens_q=actual_seq_lengths_query,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        metadata=common_prefill_metadata.sas_metadata,
+                        softmax_scale=self.softmax_scale,
+                        cmp_ratio=self.compress_ratio,
+                        ori_mask_mode=4,
+                        cmp_mask_mode=3,
+                        ori_win_left=self.window_size - 1,
+                        ori_win_right=0,
+                        layout_q="TND",
+                        layout_kv="PA_ND",
+                        **extra_attn_kwargs,
+                    )[0]
         return attn_output
 
     def _forward_decode(
@@ -2249,6 +2485,16 @@ class AscendDSAImpl(DSAAttentionImpl):
             # swa exec kv
             DeviceOperator.dsa_kv_compress_scatter(swa_kv_cache, kv, swa_decode_metadata.slot_mapping)
 
+        # Experimental: pseudo-quantize Q before sparse attention. The output
+        # remains bf16 so the existing attention kernel needs no change.
+        if (
+            self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
+        ) or (
+            self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
+        ):
+            logger.info_once(f"[decode][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+            q = pseudo_quantize_hif8_per_tensor_fixed_scale(q, scale=8.0)
+
         if self.compress_ratio > 1:
             compressor_decode_metadata = _require_decode_metadata(compressor_attn_metadata)
             compressor_state_decode_metadata = _require_decode_metadata(compressor_kv_state_metadata)
@@ -2328,6 +2574,17 @@ class AscendDSAImpl(DSAAttentionImpl):
             # A zero-row compressor output has no KV writes. Skip scatter
             # instead of passing None; A5 scatter dereferences x.view().
             if compressed_kv.shape[0] > 0:
+                # Experimental: pseudo-quantize compressed KV before writing it
+                # to the cache so later reads observe the quantized values.
+                if (
+                    self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
+                ) or (
+                    self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
+                ):
+                    logger.info_once(f"[decode][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+                    compressed_kv = pseudo_quantize_fp4_per_block(
+                        compressed_kv, block_size=self.kv_pseudo_quant_block_size
+                    )
                 DeviceOperator.dsa_kv_compress_scatter(compress_kv_cache, compressed_kv, compress_slot_mapping)
 
             if self.multistream_dsv4_dsa_overlap and self.compress_ratio == 4 and not self.skip_topk:
@@ -2367,6 +2624,47 @@ class AscendDSAImpl(DSAAttentionImpl):
 
         attn_op = DeviceOperator.get_dsa_sparse_attn_op()
         extra_attn_kwargs: dict = DeviceOperator.get_dsa_sparse_attn_base_kwargs()
+        # q is (num_decode_tokens, ...) while actual_seq_lengths_key is per-request
+        # (num_decodes,). num_decode_tokens == num_decodes * decode_token_per_req:
+        # plain decode has 1 query token per request, MTP spec decode has more.
+        # The triton kernel handles both via grid (num_q_tokens, num_heads) and
+        # token->request mapping (q_tok_idx // tokens_per_seq).
+        num_decode_tokens = q.shape[0]
+        num_decodes = actual_seq_lengths_key.numel()
+        use_triton_decode = (
+            _use_triton_decode()
+            and num_decodes > 0
+            and num_decode_tokens % num_decodes == 0
+        )
+
+        # DEBUG: log once per (compress_ratio, path) so we can confirm triton is
+        # actually hit for each layer type, without flooding every decode step.
+        global _DSA_TRITON_DECODE_LOGGED
+        _dsa_triton = (
+            use_triton_decode
+            or self.enable_dsa_triton_decode
+            or self.enable_dsa_triton_decode_c128
+        )
+        _log_key = (self.compress_ratio, "triton" if _dsa_triton else "ascend-c")
+        if _log_key not in _DSA_TRITON_DECODE_LOGGED:
+            if _dsa_triton:
+                _reason = "triton"
+            elif not (
+                _use_triton_decode()
+                or self.enable_dsa_triton_decode
+                or self.enable_dsa_triton_decode_c128
+            ):
+                _reason = "ascend-c (triton disabled)"
+            else:
+                _reason = (
+                    f"ascend-c (triton skipped: num_decode_tokens="
+                    f"{num_decode_tokens} not a multiple of num_decodes={num_decodes})"
+                )
+            logger.info(
+                "[DSA-TRITON] layer=%s compress_ratio=%s -> %s decode path",
+                layer_name, self.compress_ratio, _reason,
+            )
+            _DSA_TRITON_DECODE_LOGGED.add(_log_key)
 
         if self.compress_ratio <= 1:
             attn_output = attn_op(
@@ -2387,48 +2685,125 @@ class AscendDSAImpl(DSAAttentionImpl):
                 **extra_attn_kwargs,
             )[0]
         elif self.compress_ratio == 4:
-            attn_output = attn_op(
-                q,
-                ori_kv=swa_kv_cache,
-                cmp_kv=compress_kv_cache,
-                cmp_sparse_indices=compress_topk_idxs,
-                ori_block_table=swa_decode_metadata.block_table,
-                cmp_block_table=compressor_decode_metadata.block_table,
-                cu_seqlens_q=actual_seq_lengths_query,
-                seqused_kv=actual_seq_lengths_key,
-                sinks=self.attn_sink,
-                metadata=compressor_decode_metadata.sas_metadata,
-                softmax_scale=self.softmax_scale,
-                cmp_ratio=self.compress_ratio,
-                ori_mask_mode=4,
-                cmp_mask_mode=3,
-                ori_win_left=self.window_size - 1,
-                ori_win_right=0,
-                layout_q="TND",
-                layout_kv="PA_ND",
-                **extra_attn_kwargs,
-            )[0]
+            # Optional Triton path: replace ascend-c attn_op with a triton
+            # kernel when VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE=1.
+            if use_triton_decode:
+                attn_output = _triton_decode_c4(
+                    q=q,
+                    swa_kv_cache=swa_kv_cache,
+                    compress_kv_cache=compress_kv_cache,
+                    cmp_sparse_indices=compress_topk_idxs,
+                    ori_block_table=swa_decode_metadata.block_table,
+                    cmp_block_table=compressor_decode_metadata.block_table,
+                    seqused_kv=actual_seq_lengths_key,
+                    sinks=self.attn_sink,
+                    softmax_scale=self.softmax_scale,
+                    compress_ratio=4,
+                    ori_block_size=swa_decode_metadata.block_size,
+                    cmp_block_size=compressor_decode_metadata.block_size,
+                    ori_window_size=self.window_size,
+                )
+            else:
+                if self.enable_dsa_triton_decode:
+                    logger.info_once(f"enable_dsa_triton_decode, compress_ratio = 4")
+                    attn_output = _dsa_triton_decode(
+                        q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        cmp_sparse_indices=compress_topk_idxs,
+                        ori_block_table=swa_decode_metadata.block_table,
+                        cmp_block_table=compressor_decode_metadata.block_table,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        softmax_scale=self.softmax_scale,
+                        compress_ratio=self.compress_ratio,
+                        ori_block_size=swa_decode_metadata.block_size,
+                        cmp_block_size=compressor_decode_metadata.block_size,
+                        ori_window_size=self.window_size,
+                        max_model_len=self.vllm_config.model_config.max_model_len,
+                    )
+                else:
+                    attn_output = attn_op(
+                    # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
+                        q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        cmp_sparse_indices=compress_topk_idxs,
+                        ori_block_table=swa_decode_metadata.block_table,
+                        cmp_block_table=compressor_decode_metadata.block_table,
+                        cu_seqlens_q=actual_seq_lengths_query,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        metadata=compressor_decode_metadata.sas_metadata,
+                        softmax_scale=self.softmax_scale,
+                        cmp_ratio=self.compress_ratio,
+                        ori_mask_mode=4,
+                        cmp_mask_mode=3,
+                        ori_win_left=self.window_size - 1,
+                        ori_win_right=0,
+                        layout_q="TND",
+                        layout_kv="PA_ND",
+                        **extra_attn_kwargs,
+                    )[0]
         else:
-            attn_output = attn_op(
-                q,
-                ori_kv=swa_kv_cache,
-                cmp_kv=compress_kv_cache,
-                ori_block_table=swa_decode_metadata.block_table,
-                cmp_block_table=compressor_decode_metadata.block_table,
-                cu_seqlens_q=actual_seq_lengths_query,
-                seqused_kv=actual_seq_lengths_key,
-                sinks=self.attn_sink,
-                metadata=compressor_decode_metadata.sas_metadata,
-                softmax_scale=self.softmax_scale,
-                cmp_ratio=self.compress_ratio,
-                ori_mask_mode=4,
-                cmp_mask_mode=3,
-                ori_win_left=self.window_size - 1,
-                ori_win_right=0,
-                layout_q="TND",
-                layout_kv="PA_ND",
-                **extra_attn_kwargs,
-            )[0]
+            # c128: full compressed KV scan (no sparse_indices).
+            if use_triton_decode:
+                attn_output = _triton_decode_c4(
+                    q=q,
+                    swa_kv_cache=swa_kv_cache,
+                    compress_kv_cache=compress_kv_cache,
+                    cmp_sparse_indices=None,
+                    ori_block_table=swa_decode_metadata.block_table,
+                    cmp_block_table=compressor_decode_metadata.block_table,
+                    seqused_kv=actual_seq_lengths_key,
+                    sinks=self.attn_sink,
+                    softmax_scale=self.softmax_scale,
+                    compress_ratio=self.compress_ratio,
+                    ori_block_size=swa_decode_metadata.block_size,
+                    cmp_block_size=compressor_decode_metadata.block_size,
+                    ori_window_size=self.window_size,
+                )
+            else:
+                if self.enable_dsa_triton_decode_c128:
+                    logger.info_once(f"enable_dsa_triton_decode_c128, compress_ratio = 128")
+                    attn_output = _dsa_triton_decode(
+                        q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        cmp_sparse_indices=None,
+                        ori_block_table=swa_decode_metadata.block_table,
+                        cmp_block_table=compressor_decode_metadata.block_table,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        softmax_scale=self.softmax_scale,
+                        compress_ratio=self.compress_ratio,
+                        ori_block_size=swa_decode_metadata.block_size,
+                        cmp_block_size=compressor_decode_metadata.block_size,
+                        ori_window_size=self.window_size,
+                        max_model_len=self.vllm_config.model_config.max_model_len,
+                    )
+                else:
+                    attn_output = attn_op(
+                    # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
+                        q,
+                        ori_kv=swa_kv_cache,
+                        cmp_kv=compress_kv_cache,
+                        ori_block_table=swa_decode_metadata.block_table,
+                        cmp_block_table=compressor_decode_metadata.block_table,
+                        cu_seqlens_q=actual_seq_lengths_query,
+                        seqused_kv=actual_seq_lengths_key,
+                        sinks=self.attn_sink,
+                        metadata=compressor_decode_metadata.sas_metadata,
+                        softmax_scale=self.softmax_scale,
+                        cmp_ratio=self.compress_ratio,
+                        ori_mask_mode=4,
+                        cmp_mask_mode=3,
+                        ori_win_left=self.window_size - 1,
+                        ori_win_right=0,
+                        layout_q="TND",
+                        layout_kv="PA_ND",
+                        **extra_attn_kwargs,
+                    )[0]
         return attn_output
 
     def _indexer_qkv_prepare(
