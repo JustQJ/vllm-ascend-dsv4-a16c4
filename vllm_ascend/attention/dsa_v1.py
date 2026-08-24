@@ -1556,14 +1556,21 @@ class AscendDSAImpl(DSAAttentionImpl):
         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
         # Experimental pseudo-quantization of q/kv before DSA attention.
         # Enabled via additional_config.enable_qkv_pseudo_quant=true.
+        # kv switch controls cmp_kv fp4 only; q hif8 is controlled separately.
         self.enable_qkv_pseudo_quant = bool(
             getattr(ascend_config, "enable_qkv_pseudo_quant", False)
         )
         self.enable_qkv_pseudo_quant_c128 = bool(
             getattr(ascend_config, "enable_qkv_pseudo_quant_c128", False)
         )
+        self.enable_q_pseudo_quant = bool(
+            getattr(ascend_config, "enable_q_pseudo_quant", False)
+        )
+        self.enable_q_pseudo_quant_c128 = bool(
+            getattr(ascend_config, "enable_q_pseudo_quant_c128", False)
+        )
         self.kv_pseudo_quant_block_size = int(
-            getattr(ascend_config, "kv_pseudo_quant_block_size", 16)
+            getattr(ascend_config, "kv_pseudo_quant_block_size", 32)
         )
         # Route DSA decode attention through the Triton kernel
         # (kv_quant_sparse_attn_triton) instead of the ascend-c op.
@@ -2108,11 +2115,11 @@ class AscendDSAImpl(DSAAttentionImpl):
         # Experimental: pseudo-quantize Q before sparse attention. The output
         # remains bf16 so the existing attention kernel needs no change.
         if (
-            self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
+            self.compress_ratio == 4 and self.enable_q_pseudo_quant
         ) or (
-            self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
+            self.compress_ratio == 128 and self.enable_q_pseudo_quant_c128
         ):
-            logger.info_once(f"[prefill][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+            logger.info_once(f"[prefill][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_q_pseudo_quant:{self.enable_q_pseudo_quant}, enable_q_pseudo_quant_c128:{self.enable_q_pseudo_quant_c128}")
             q = pseudo_quantize_hif8_per_tensor_fixed_scale(q, scale=8.0)
 
         attn_op = DeviceOperator.get_dsa_sparse_attn_op()
@@ -2227,7 +2234,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                 ) or (
                     self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
                 ):
-                    logger.info_once(f"[prefill][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+                    logger.info_once(f"[prefill][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}, kv_pseudo_quant_block_size: {self.kv_pseudo_quant_block_size}")
                     compressed_kv = pseudo_quantize_fp4_per_block(
                         compressed_kv, block_size=self.kv_pseudo_quant_block_size
                     )
@@ -2488,11 +2495,11 @@ class AscendDSAImpl(DSAAttentionImpl):
         # Experimental: pseudo-quantize Q before sparse attention. The output
         # remains bf16 so the existing attention kernel needs no change.
         if (
-            self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
+            self.compress_ratio == 4 and self.enable_q_pseudo_quant
         ) or (
-            self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
+            self.compress_ratio == 128 and self.enable_q_pseudo_quant_c128
         ):
-            logger.info_once(f"[decode][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+            logger.info_once(f"[decode][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_q_pseudo_quant:{self.enable_q_pseudo_quant}, enable_q_pseudo_quant_c128:{self.enable_q_pseudo_quant_c128}")
             q = pseudo_quantize_hif8_per_tensor_fixed_scale(q, scale=8.0)
 
         if self.compress_ratio > 1:
@@ -2581,7 +2588,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                 ) or (
                     self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
                 ):
-                    logger.info_once(f"[decode][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}")
+                    logger.info_once(f"[decode][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128},  kv_pseudo_quant_block_size: {self.kv_pseudo_quant_block_size}")
                     compressed_kv = pseudo_quantize_fp4_per_block(
                         compressed_kv, block_size=self.kv_pseudo_quant_block_size
                     )

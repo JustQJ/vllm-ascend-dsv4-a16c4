@@ -163,9 +163,16 @@ class AscendConfig:
         self.enable_sleep_mode_extra_cleanup = additional_config.get("enable_sleep_mode_extra_cleanup", False)
         self.multistream_dsv4_dsa_overlap = additional_config.get("multistream_dsv4_dsa_overlap", True)
         # Experimental pseudo-quantization of q/kv before DSA attention.
+        # kv only: pseudo-quantize cmp_kv (fp4) before it is written to the
+        # compressed KV cache. q is controlled independently below.
         self.enable_qkv_pseudo_quant = bool(additional_config.get("enable_qkv_pseudo_quant", False))
-        # Pseudo-quantize q (hif8) + cmp_kv (fp4) on compress_ratio==128 layers.
+        # Pseudo-quantize cmp_kv (fp4) on compress_ratio==128 layers.
         self.enable_qkv_pseudo_quant_c128 = bool(additional_config.get("enable_qkv_pseudo_quant_c128", False))
+        # Pseudo-quantize q (hif8) on compress_ratio==4 layers. Independent of
+        # the kv switch so q/kv can be punctured separately.
+        self.enable_q_pseudo_quant = bool(additional_config.get("enable_q_pseudo_quant", False))
+        # Pseudo-quantize q (hif8) on compress_ratio==128 layers.
+        self.enable_q_pseudo_quant_c128 = bool(additional_config.get("enable_q_pseudo_quant_c128", False))
         self.kv_pseudo_quant_block_size = int(additional_config.get("kv_pseudo_quant_block_size", 32))
         self.enable_prefill_mc2 = bool(additional_config.get("enable_prefill_mc2", False))
         # Route DSA decode attention through the Triton kernel
