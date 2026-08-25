@@ -13,7 +13,7 @@ export OMP_PROC_BIND=false
 export OMP_NUM_THREADS=10
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_BUFFSIZE=1024
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export ASCEND_RT_VISIBLE_DEVICES=2,3,4,5
 
 # Keep attention (DSA) out of the ACL graph: capture the FULL decode graph in
 # segments split at every attention forward; each attention runs eagerly
@@ -32,7 +32,7 @@ vllm serve /mnt/share/weight/DeepSeek-V4-Flash \
   --enable-expert-parallel \
   --async-scheduling \
   --max-num-seqs 64 \
-  --port 9002 \
+  --port 9007 \
   --block-size 128 \
   --no-enable-prefix-caching \
   --tokenizer-mode deepseek_v4 \
@@ -43,7 +43,7 @@ vllm serve /mnt/share/weight/DeepSeek-V4-Flash \
   --api_server_count 1 \
   --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager": true}' \
   --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/mnt/share/t00970481/vllm-profile", "torch_profiler_with_stack": false}' \
-  --additional_config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": true, "enable_qkv_pseudo_quant": false}' \
+  --additional_config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": true, "enable_qkv_pseudo_quant": true, "enable_qkv_pseudo_quant_c128": true, "kv_pseudo_quant_block_size": 32}' \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
   # --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'
   # --compilation-config '{"cudagraph_mode": "PIECEWISE"}'
