@@ -16,75 +16,90 @@ import torch
 import torch.nn.functional as F
 from vllm.logger import logger
 
-def _pad_to_multiple(x: torch.Tensor, dim: int, multiple: int) -> torch.Tensor:
-    """Pad ``x`` along ``dim`` so its size is a multiple of ``multiple``.
-
-    Uses zero padding and avoids Python control flow so it is safe under
-    graph capture. ``multiple`` must be a compile-time constant.
-    """
-    size = x.size(dim)
-    remainder = size % multiple
-    # remainder is an int here because ``size`` is an int under eager mode and
-    # a compile-time constant under graph capture. F.pad with zero total padding
-    # is a no-op, so we can always call it without branching.
-    pad_amount = (multiple - remainder) % multiple
-    dim_pos = dim % x.dim()
-    pads = [0, 0] * x.dim()
-    pads[(x.dim() - 1 - dim_pos) * 2 + 1] = pad_amount
-    return F.pad(x, pads)
+_MXFP4_EPSILON = 1e-12
+_MXFP4_MIN_EXP = 0
+_MXFP4_SCALE_FACTOR = 2.0
+_MXFP4_INV_SCALE_FACTOR = 0.5
+_MXFP4_MAX_NORM = 6.0
 
 
+def _pad_last_dim_to_multiple(x: torch.Tensor, multiple: int) -> torch.Tensor:
+    """Pad the last dimension to a multiple of ``multiple``."""
+    pad_amount = (multiple - x.size(-1) % multiple) % multiple
+    return F.pad(x, (0, pad_amount))
+
+# c7 quant，原本最大值应该是6
 def pseudo_quantize_fp4_per_block(
     x: torch.Tensor,
     block_size: int = 32,
     scale_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Pseudo-quantize tensor to FP4 with per-block scaling.
-
-    Args:
-        x: Input tensor of shape ``[..., last_dim]``. The last dimension is
-            padded to a multiple of ``block_size`` internally if needed.
-        block_size: Size of each quantization block along the last dimension.
-            Must be a compile-time constant for graph capture.
-        scale_dtype: Dtype of the computed scale tensor. Defaults to bf16.
-
-    Returns:
-        A tensor with the same shape and dtype as ``x`` that has been through a
-        simulated FP4 round-trip.
-    """
-    logger.info_once(f"对kv进行FP4量化")
+    """Simulate symmetric FP4 E2M1 per-block quantization/dequantization."""
     original_shape = x.shape
     original_last_dim = x.size(-1)
-
-    # Pad last dim to a multiple of block_size without data-dependent branching.
-    x_padded = _pad_to_multiple(x, dim=-1, multiple=block_size)
+    
+    # assert original_last_dim % block_size == 0
+    x_padded = _pad_last_dim_to_multiple(x, block_size)
     padded_last_dim = x_padded.size(-1)
     num_blocks = padded_last_dim // block_size
 
-    # Collapse all leading dimensions; keep padded last dim.
-    x_2d = x_padded.reshape(-1, padded_last_dim)
-    x_blocks = x_2d.reshape(-1, num_blocks, block_size)
+    x_blocks = x_padded.reshape(-1, num_blocks, block_size)
 
-    # FP4 symmetric quantization range [-8, 7].
     fp4_max = 7.0
 
-    # Per-block scale: max(|x|) / fp4_max. Clamp avoids div-by-zero in graph.
-    scale = x_blocks.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / fp4_max
-    scale = scale.to(scale_dtype)
+    scale = (
+        x_blocks.abs()
+        .amax(dim=-1, keepdim=True)
+        .clamp(min=1e-12)
+        / fp4_max
+    )
 
-    # Round-trip in fp32 for numerical stability.
-    x_blocks_fp32 = x_blocks.to(torch.float32)
-    scale_fp32 = scale.to(torch.float32)
-    quant = torch.clamp(torch.round(x_blocks_fp32 / scale_fp32), -fp4_max, fp4_max)
-    dequant = (quant * scale_fp32).to(x.dtype)
+    scale = scale.to(scale_dtype).to(torch.float32)
 
-    # Reshape back and remove padding to restore original shape.
-    # Always slice to original_last_dim; when no padding was added this is a
-    # no-op identity slice. Static slice indices keep the op graph-capture safe.
-    dequant_padded = dequant.reshape(x_padded.shape)
-    slices = tuple(slice(None) for _ in range(x.dim()))
-    slices = slices[:-1] + (slice(0, original_last_dim),)
-    return dequant_padded[slices].reshape(original_shape)
+    # ----------------------------------------------------------
+    # Normalize
+    # ----------------------------------------------------------
+    quantized = x_blocks.to(torch.float32) / scale
+
+    # ----------------------------------------------------------
+    # FP4 E2M1 quantization
+    # ----------------------------------------------------------
+    private_exp = torch.floor(
+        torch.log2(
+            quantized.abs().clamp(min=_MXFP4_EPSILON)
+        )
+    ).clamp(min=_MXFP4_MIN_EXP)
+
+    quantized = (
+        quantized
+        * torch.exp2(-private_exp)
+        * _MXFP4_SCALE_FACTOR
+    )
+
+    quantized_sign = torch.sign(quantized)
+
+    quantized = (
+        quantized_sign
+        * torch.floor(quantized.abs() + 0.5)
+    )
+
+    quantized = (
+        quantized
+        * _MXFP4_INV_SCALE_FACTOR
+        * torch.exp2(private_exp)
+    ).clamp(
+        -_MXFP4_MAX_NORM,
+        _MXFP4_MAX_NORM,
+    )
+
+    # ----------------------------------------------------------
+    # Dequantize
+    # ----------------------------------------------------------
+    dequantized = (
+        quantized * scale
+    ).to(x.dtype).reshape(x_padded.shape)
+
+    return dequantized[..., :original_last_dim].reshape(original_shape)
 
 
 def _hif8_pseudo_quantize_per_tensor(
