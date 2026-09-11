@@ -22,22 +22,97 @@ _MXFP4_SCALE_FACTOR = 2.0
 _MXFP4_INV_SCALE_FACTOR = 0.5
 _MXFP4_MAX_NORM = 6.0
 
+# Representable range of each supported scale storage dtype. The per-block
+# scale is round-tripped through ``scale_dtype`` to simulate real quantized
+# scale storage; clamping to the dtype's range before the cast keeps the
+# stored scale from underflowing to zero (inf/nan on the later divide) or
+# saturating unexpectedly. e4m3fn: min subnormal 2^-9, max finite 448.
+_SCALE_DTYPE_LIMITS: dict[torch.dtype, tuple[float, float]] = {
+    torch.float8_e4m3fn: (2.0**-9, 448.0),
+}
+_DEFAULT_SCALE_LIMITS = (1e-12, float("inf"))
+
+# FP4 format variants, named by the max norm used for the per-block scale
+# (amax / fp4_max). "c7": current experimental variant — scale = amax/7, so
+# normalized values in (6, 7] clip to the ±6 clamp (top-of-block clipping).
+# "c6": E2M1-consistent variant — scale = amax/6, normalized values never
+# exceed the clamp, no clipping.
+_FP4_FORMAT_MAX_NORM: dict[str, float] = {
+    "c6": 6.0,
+    "c7": 7.0,
+}
+
+
+def parse_fp4_max(name: str) -> float:
+    """Resolve an FP4 format name ("c6"/"c7") to its scale max norm.
+
+    Raises ``ValueError`` on anything else so a typo in additional_config
+    fails fast at worker startup.
+    """
+    fp4_max = _FP4_FORMAT_MAX_NORM.get(str(name).lower())
+    if fp4_max is None:
+        raise ValueError(
+            f"Unsupported pseudo-quant FP4 format: {name!r}. Supported "
+            f"formats: {sorted(_FP4_FORMAT_MAX_NORM)}"
+        )
+    return fp4_max
+
+
+# Config-string aliases accepted by ``parse_scale_dtype``.
+_SCALE_DTYPE_ALIASES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float8_e4m3fn": torch.float8_e4m3fn,
+    "fp8_e4m3": torch.float8_e4m3fn,
+    "e4m3": torch.float8_e4m3fn,
+}
+
+
+def parse_scale_dtype(name: str) -> torch.dtype:
+    """Resolve a scale-dtype config string to a torch dtype.
+
+    Accepts "bfloat16"/"bf16", "float16"/"fp16", and
+    "float8_e4m3fn"/"fp8_e4m3"/"e4m3". Raises ``ValueError`` on anything else
+    so a typo in additional_config fails fast at worker startup.
+    """
+    dtype = _SCALE_DTYPE_ALIASES.get(str(name).lower())
+    if dtype is None:
+        raise ValueError(
+            f"Unsupported pseudo-quant scale dtype: {name!r}. Supported "
+            f"aliases: {sorted(set(_SCALE_DTYPE_ALIASES))}"
+        )
+    return dtype
+
 
 def _pad_last_dim_to_multiple(x: torch.Tensor, multiple: int) -> torch.Tensor:
     """Pad the last dimension to a multiple of ``multiple``."""
     pad_amount = (multiple - x.size(-1) % multiple) % multiple
     return F.pad(x, (0, pad_amount))
 
-# c7 quant，原本最大值应该是6
+# c7 quant，原本最大值应该是6；通过 fp4_max 参数选择 c6/c7
 def pseudo_quantize_fp4_per_block(
     x: torch.Tensor,
     block_size: int = 32,
     scale_dtype: torch.dtype = torch.bfloat16,
+    fp4_max: float = 7.0,
 ) -> torch.Tensor:
-    """Simulate symmetric FP4 E2M1 per-block quantization/dequantization."""
+    """Simulate symmetric FP4 E2M1 per-block quantization/dequantization.
+
+    ``block_size`` selects the per-block granularity (e.g. 32 or 16) and
+    ``scale_dtype`` the simulated storage dtype of the per-block scales
+    (``torch.bfloat16`` or ``torch.float8_e4m3fn``): block=16 + e4m3 scale
+    simulates an NVFP4-style scheme, block=32 + bf16 the current baseline.
+
+    ``fp4_max`` selects the c6/c7 scale convention: 7.0 ("c7", default,
+    scale = amax/7 with top-of-block clipping at the ±6 clamp) or 6.0
+    ("c6", scale = amax/6, E2M1-consistent, no clipping). See
+    ``parse_fp4_max``.
+    """
     original_shape = x.shape
     original_last_dim = x.size(-1)
-    
+
     # assert original_last_dim % block_size == 0
     x_padded = _pad_last_dim_to_multiple(x, block_size)
     padded_last_dim = x_padded.size(-1)
@@ -45,14 +120,12 @@ def pseudo_quantize_fp4_per_block(
 
     x_blocks = x_padded.reshape(-1, num_blocks, block_size)
 
-    fp4_max = 7.0
-
-    scale = (
-        x_blocks.abs()
-        .amax(dim=-1, keepdim=True)
-        .clamp(min=1e-12)
-        / fp4_max
-    )
+    scale = x_blocks.abs().amax(dim=-1, keepdim=True) / fp4_max
+    # Clamp to the storage dtype's representable range BEFORE the cast so the
+    # stored scale never underflows to zero (inf/nan on the divide below) or
+    # saturates unexpectedly. Only fp8 scales are meaningfully bounded.
+    scale_min, scale_max = _SCALE_DTYPE_LIMITS.get(scale_dtype, _DEFAULT_SCALE_LIMITS)
+    scale = scale.clamp(min=scale_min, max=scale_max)
 
     scale = scale.to(scale_dtype).to(torch.float32)
 

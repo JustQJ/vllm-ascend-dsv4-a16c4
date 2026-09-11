@@ -39,6 +39,8 @@ from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 
 # Pseudo-quantization helpers for DSA attention inputs (experimental).
 from vllm_ascend.attention.pseudo_quant import (
+    parse_fp4_max,
+    parse_scale_dtype,
     pseudo_quantize_fp4_per_block,
     pseudo_quantize_hif8_per_tensor_fixed_scale,
 )
@@ -1572,6 +1574,17 @@ class AscendDSAImpl(DSAAttentionImpl):
         self.kv_pseudo_quant_block_size = int(
             getattr(ascend_config, "kv_pseudo_quant_block_size", 32)
         )
+        # Simulated storage dtype of the per-block KV scales (bfloat16 /
+        # float8_e4m3fn). Resolved here so an invalid additional_config value
+        # fails at worker startup instead of at the first attention forward.
+        self.kv_pseudo_quant_scale_dtype = parse_scale_dtype(
+            str(getattr(ascend_config, "kv_pseudo_quant_scale_dtype", "bfloat16"))
+        )
+        # FP4 scale convention (c6/c7). Resolved for the same fail-fast reason.
+        self.kv_pseudo_quant_fp4_format = str(
+            getattr(ascend_config, "kv_pseudo_quant_fp4_format", "c7")
+        )
+        self.kv_pseudo_quant_fp4_max = parse_fp4_max(self.kv_pseudo_quant_fp4_format)
         # Route DSA decode attention through the Triton kernel
         # (kv_quant_sparse_attn_triton) instead of the ascend-c op.
         self.enable_dsa_triton_decode = bool(
@@ -2234,9 +2247,20 @@ class AscendDSAImpl(DSAAttentionImpl):
                 ) or (
                     self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
                 ):
-                    logger.info_once(f"[prefill][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128}, kv_pseudo_quant_block_size: {self.kv_pseudo_quant_block_size}")
+                    logger.info_once(
+                        "[prefill][开始进行cmp_kv fp4伪量化]"
+                        f"compress_ratio: {self.compress_ratio}, "
+                        f"enable_qkv_pseudo_quant: {self.enable_qkv_pseudo_quant}, "
+                        f"enable_qkv_pseudo_quant_c128: {self.enable_qkv_pseudo_quant_c128}, "
+                        f"kv_pseudo_quant_block_size: {self.kv_pseudo_quant_block_size}, "
+                        f"kv_pseudo_quant_scale_dtype: {self.kv_pseudo_quant_scale_dtype}, "
+                        f"kv_pseudo_quant_fp4_format: {self.kv_pseudo_quant_fp4_format}"
+                    )
                     compressed_kv = pseudo_quantize_fp4_per_block(
-                        compressed_kv, block_size=self.kv_pseudo_quant_block_size
+                        compressed_kv,
+                        block_size=self.kv_pseudo_quant_block_size,
+                        scale_dtype=self.kv_pseudo_quant_scale_dtype,
+                        fp4_max=self.kv_pseudo_quant_fp4_max,
                     )
                 DeviceOperator.dsa_kv_compress_scatter(compress_kv_cache, compressed_kv, compress_slot_mapping)
 
@@ -2588,9 +2612,20 @@ class AscendDSAImpl(DSAAttentionImpl):
                 ) or (
                     self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
                 ):
-                    logger.info_once(f"[decode][开始进行cmp_kv fp4伪量化]compress_ratio :{self.compress_ratio}, enable_qkv_pseudo_quant:{self.enable_qkv_pseudo_quant}, enable_qkv_pseudo_quant_c128:{self.enable_qkv_pseudo_quant_c128},  kv_pseudo_quant_block_size: {self.kv_pseudo_quant_block_size}")
+                    logger.info_once(
+                        "[decode][开始进行cmp_kv fp4伪量化]"
+                        f"compress_ratio: {self.compress_ratio}, "
+                        f"enable_qkv_pseudo_quant: {self.enable_qkv_pseudo_quant}, "
+                        f"enable_qkv_pseudo_quant_c128: {self.enable_qkv_pseudo_quant_c128}, "
+                        f"kv_pseudo_quant_block_size: {self.kv_pseudo_quant_block_size}, "
+                        f"kv_pseudo_quant_scale_dtype: {self.kv_pseudo_quant_scale_dtype}, "
+                        f"kv_pseudo_quant_fp4_format: {self.kv_pseudo_quant_fp4_format}"
+                    )
                     compressed_kv = pseudo_quantize_fp4_per_block(
-                        compressed_kv, block_size=self.kv_pseudo_quant_block_size
+                        compressed_kv,
+                        block_size=self.kv_pseudo_quant_block_size,
+                        scale_dtype=self.kv_pseudo_quant_scale_dtype,
+                        fp4_max=self.kv_pseudo_quant_fp4_max,
                     )
                 DeviceOperator.dsa_kv_compress_scatter(compress_kv_cache, compressed_kv, compress_slot_mapping)
 

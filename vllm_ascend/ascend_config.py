@@ -174,6 +174,15 @@ class AscendConfig:
         # Pseudo-quantize q (hif8) on compress_ratio==128 layers.
         self.enable_q_pseudo_quant_c128 = bool(additional_config.get("enable_q_pseudo_quant_c128", False))
         self.kv_pseudo_quant_block_size = int(additional_config.get("kv_pseudo_quant_block_size", 32))
+        # Simulated storage dtype of the per-block KV scales: "bfloat16"
+        # (default) or "float8_e4m3fn" (alias "e4m3"/"fp8_e4m3"). Combined
+        # with kv_pseudo_quant_block_size=16 this simulates an NVFP4-style
+        # scheme; block=32 + bfloat16 is the MXFP4-like baseline.
+        self.kv_pseudo_quant_scale_dtype = str(additional_config.get("kv_pseudo_quant_scale_dtype", "bfloat16"))
+        # FP4 scale convention: "c7" (default, scale = amax/7 with top-of-block
+        # clipping at the +-6 clamp) or "c6" (scale = amax/6, E2M1-consistent,
+        # no clipping).
+        self.kv_pseudo_quant_fp4_format = str(additional_config.get("kv_pseudo_quant_fp4_format", "c7"))
         self.enable_prefill_mc2 = bool(additional_config.get("enable_prefill_mc2", False))
         # Route DSA decode attention through the Triton kernel
         # (kv_quant_sparse_attn_triton) instead of the ascend-c op.
