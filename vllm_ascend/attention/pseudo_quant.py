@@ -39,7 +39,9 @@ _DEFAULT_SCALE_LIMITS = (1e-12, float("inf"))
 # exceed the clamp, no clipping.
 _FP4_FORMAT_MAX_NORM: dict[str, float] = {
     "c6": 6.0,
-    "c7": 7.0,
+    "c7": 7,
+    "c725": 7.25,
+    "c75": 7.5
 }
 
 
@@ -110,6 +112,7 @@ def pseudo_quantize_fp4_per_block(
     ("c6", scale = amax/6, E2M1-consistent, no clipping). See
     ``parse_fp4_max``.
     """
+    logger.info_once(f"==================================> block_size {block_size}, scale_dtype {scale_dtype}, fp4_max {fp4_max}")
     original_shape = x.shape
     original_last_dim = x.size(-1)
 

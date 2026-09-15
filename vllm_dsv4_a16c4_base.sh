@@ -13,7 +13,7 @@ export OMP_PROC_BIND=false
 export OMP_NUM_THREADS=10
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_BUFFSIZE=1024
-export ASCEND_RT_VISIBLE_DEVICES=2,3,4,5
+export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
 
 # Keep attention (DSA) out of the ACL graph: capture the FULL decode graph in
 # segments split at every attention forward; each attention runs eagerly
@@ -39,6 +39,7 @@ vllm serve /mnt/share/weight/DeepSeek-V4-Flash \
   --tool-call-parser deepseek_v4 \
   --enable-auto-tool-choice \
   --reasoning-parser deepseek_v4 \
+  --tensor-parallel-size 1 \
   --data-parallel-size 4 \
   --api_server_count 1 \
   --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager": true}' \
