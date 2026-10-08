@@ -72,6 +72,7 @@ from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache as VllmDeepseekV4SWACache
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
@@ -189,17 +190,24 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
         self.block_size = _dsv4_block_sizes()[cache_config.block_size][0][1]
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        if get_ascend_device_type() in {AscendDeviceType.A5}:
+        # bf16-sim (C4A8-DSA): keep the natural 512-dim bf16 page even on A5
+        # instead of the 640B packed fp8 page.
+        bf16_sim = bool(envs.VLLM_ASCEND_KV_CACHE_BF16_SIM)
+        if bf16_sim:
+            self.dtype = torch.bfloat16
+        if get_ascend_device_type() in {AscendDeviceType.A5} and not bf16_sim:
             self.dtype = torch.float8_e4m3fn
             vllm_config.cache_config.cache_dtype = "float8_e4m3fn"
-        cached_head_size = self.head_dim + 128 if get_ascend_device_type() in {AscendDeviceType.A5} else self.head_dim
+        cached_head_size = (
+            self.head_dim + 128 if get_ascend_device_type() in {AscendDeviceType.A5} and not bf16_sim else self.head_dim
+        )
         return AscendSlidingWindowMLASpec(
             block_size=self.block_size,
             num_kv_heads=1,
             head_size=cached_head_size,
             dtype=self.dtype,
             sliding_window=self.window_size,
-            cache_dtype_str=self.cache_config.cache_dtype,
+            cache_dtype_str="bfloat16" if bf16_sim else self.cache_config.cache_dtype,
             model_version="deepseek_v4",
             alignment=None,
         )

@@ -268,46 +268,65 @@ def _hif8_pseudo_quantize_per_tensor(
 
 
 def _quant_hif8(x: torch.Tensor) -> torch.Tensor:
-    """Raw HiFloat8 quantization (no scaling).
+    """Raw HiFloat8 fake quantization for FP32 input."""
 
-    Maps each value to the nearest representable HiFloat8 value. The sign is
-    preserved and zero stays zero. Implemented with ``torch.where`` instead of
-    in-place indexed assignment so it is safe under ``torch.compile`` / ACL
-    graph capture.
+    assert x.dtype == torch.float32
 
-    Args:
-        x: Input tensor of dtype FP32/BF16/FP16.
-
-    Returns:
-        A tensor with the same shape and dtype as ``x`` after raw HiF8 rounding.
-    """
     x_unsigned = torch.abs(x)
     sign = torch.sign(x)
 
-    # Add a tiny epsilon to avoid log2(0). The epsilon depends on the input
-    # dtype so that very small normal FP16 values are not pulled to a smaller
-    # exponent than intended.
-    # if x.dtype == torch.float16:
-    #     eps = 2**-14
-    # else:
-    #     eps = 2**-45
-    eps = 2**-45
-    e = torch.floor(torch.log2(x_unsigned + eps))
+    # 避免 log2(0)，不改变任何非零输入
+    safe_x = torch.where(
+        x_unsigned == 0,
+        torch.ones_like(x_unsigned),
+        x_unsigned,
+    )
+
+    e = torch.floor(torch.log2(safe_x))
+
+    # HiF8:
+    #   minimum non-zero = 2^-22
+    #   maximum finite exponent = 15
+    #
+    # e < -22 时，统一按 2^-22 的量化步长处理，
+    # 这样最终会在 0 和 2^-22 之间做 rounding。
+    e = torch.clamp(e, min=-22.0, max=15.0)
 
     abse = e.abs()
 
-    # Mantissa width assignment based on exponent magnitude:
-    # |e| <= 3 -> 3 bits, |e| <= 7 -> 2 bits, |e| <= 15 -> 1 bit, else 0 bits.
+    # |e| <= 3  : 3 mantissa bits
+    # |e| <= 7  : 2 mantissa bits
+    # |e| <= 15 : 1 mantissa bit
+    # e=-16 ... -22:
+    #     DML，只能表示 2^e，因此相当于 mant_bits=0
     mant_bits = torch.where(
-        abse <= 3, 3.0, torch.where(abse <= 7, 2.0, torch.where(abse <= 15, 1.0, 0.0))
+        abse <= 3,
+        3.0,
+        torch.where(
+            abse <= 7,
+            2.0,
+            torch.where(abse <= 15, 1.0, 0.0),
+        ),
     )
 
-    res = (
-        torch.floor(x_unsigned * 2.0 ** (-e + mant_bits) + 0.5)
-        * 2.0 ** (e - mant_bits)
-        * sign
+    step = torch.pow(2.0, e - mant_bits)
+
+    # x_unsigned >= 0，因此 floor(x + 0.5)
+    # 对应 round-half-away-from-zero
+    res = torch.floor(x_unsigned / step + 0.5) * step
+
+    # 如果采用 saturation
+    max_finite = 2.0**15
+    res = torch.clamp(res, max=max_finite)
+
+    # 保证 0 -> 0
+    res = torch.where(
+        x_unsigned == 0,
+        torch.zeros_like(res),
+        res,
     )
-    return res
+
+    return res * sign
 
 
 def pseudo_quantize_hif8_per_tensor_fixed_scale(

@@ -10,14 +10,24 @@ import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.abstract import DSAAttentionImpl
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+
+# Pseudo-quantization helpers for DSA attention inputs (experimental).
+from vllm_ascend.attention.pseudo_quant import (
+    parse_fp4_max,
+    parse_scale_dtype,
+    pseudo_quantize_fp4_per_block,
+    pseudo_quantize_hif8_per_tensor_fixed_scale,
+)
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, split_decodes_and_prefills
 from vllm_ascend.compilation.breakable_acl_graph import eager_break_during_capture
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -36,16 +46,6 @@ from vllm_ascend.utils import (
     oproj_tp_enable,
 )
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
-
-# Pseudo-quantization helpers for DSA attention inputs (experimental).
-from vllm_ascend.attention.pseudo_quant import (
-    parse_fp4_max,
-    parse_scale_dtype,
-    pseudo_quantize_fp4_per_block,
-    pseudo_quantize_hif8_per_tensor_fixed_scale,
-)
-from vllm_ascend.attention.kv_quant_sparse_attn_sharedkv_reference import kv_quant_sparse_attn_sharedkv_pytorch
-from vllm.logger import logger
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -69,8 +69,6 @@ _DSA_TRITON_DECODE_LOGGED: set = set()
 
 def _use_triton_decode() -> bool:
     """Return whether the experimental Triton decode path is enabled."""
-    from vllm_ascend import envs
-
     return envs.VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE
 
 
@@ -114,10 +112,10 @@ def _dsa_triton_decode(
     num_seqs = seqused_kv.shape[0]
     tokens_per_seq = q.shape[0] // num_seqs
     if cmp_sparse_indices is not None:
-        logger.info_once(
-            "[DSA-TRITON] cmp_sparse_indices orig shape=%s dtype=%s",
-            tuple(cmp_sparse_indices.shape), cmp_sparse_indices.dtype,
-        )
+        # logger.info_once(
+        #     "[DSA-TRITON] cmp_sparse_indices orig shape=%s dtype=%s",
+        #     tuple(cmp_sparse_indices.shape), cmp_sparse_indices.dtype,
+        # )
         # IndexCache returns cmp indices as [T, 1, K]; collapse to the 2D [T, K]
         # the kernel indexes with q_tok * TOPK + k.
         if cmp_sparse_indices.dim() > 2:
@@ -1599,6 +1597,38 @@ class AscendDSAImpl(DSAAttentionImpl):
         self.enable_dsa_triton_prefill_c128 = bool(
             getattr(ascend_config, "enable_dsa_triton_prefill_c128", False)
         )
+        # Pseudo-quantize q (hif8) on pure-SWA (compress_ratio<=1) layers.
+        # Orthogonal to the bf16-sim master switch: the q round-trip returns
+        # bf16 before attention, so this also applies under MXFP8 cache mode.
+        self.enable_q_pseudo_quant_swa = bool(getattr(ascend_config, "enable_q_pseudo_quant_swa", False))
+        # C4A8-DSA bf16-cache full-pseudo-quant simulation master switch
+        # (hif8_c4a8_dsa.md): SWA KV HiF8(8.0) pseudo-quant + bf16 direct-store
+        # cache, cmp KV keeps FP4 pseudo-quant, P hif8 covers the SWA branch.
+        self.kv_cache_bf16_sim = bool(envs.VLLM_ASCEND_KV_CACHE_BF16_SIM)
+        if self.kv_cache_bf16_sim:
+            # The ascend-c sparse attention op requires the 640B packed KV
+            # layout, so bf16-cache mode must route every layer type through
+            # the Triton kernels; the legacy env-var triton entry
+            # (dsa_triton_decode) only understands the packed layout.
+            if envs.VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE:
+                raise ValueError(
+                    "VLLM_ASCEND_KV_CACHE_BF16_SIM=1 is incompatible with "
+                    "VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE=1 (packed-layout "
+                    "kernel); use the additional_config enable_dsa_triton_* "
+                    "switches instead."
+                )
+            if not (
+                self.enable_dsa_triton_decode
+                and self.enable_dsa_triton_prefill
+                and self.enable_dsa_triton_decode_c128
+                and self.enable_dsa_triton_prefill_c128
+            ):
+                raise ValueError(
+                    "VLLM_ASCEND_KV_CACHE_BF16_SIM=1 requires all-Triton DSA "
+                    "attention: set enable_dsa_triton_decode, "
+                    "enable_dsa_triton_prefill, enable_dsa_triton_decode_c128 "
+                    "and enable_dsa_triton_prefill_c128 to true."
+                )
         self.vllm_config = get_current_vllm_config()
 
         # indexer param
@@ -1983,6 +2013,10 @@ class AscendDSAImpl(DSAAttentionImpl):
                 rotary_mode="interleave",
                 partial_slice=[self.nope_head_dim, self.head_dim],
             )
+            if self.kv_cache_bf16_sim:
+                # bf16-sim: HiF8 pseudo-quantize SWA KV before the direct
+                # bf16 store (the only new quantization point for SWA KV).
+                kv = pseudo_quantize_hif8_per_tensor_fixed_scale(kv, scale=8.0)
             DeviceOperator.dsa_kv_compress_scatter(swa_kv_cache, kv, slot_mapping)
 
         if is_prefill:
@@ -2123,16 +2157,25 @@ class AscendDSAImpl(DSAAttentionImpl):
             )
 
             # swa exec kv
+            if self.kv_cache_bf16_sim:
+                # bf16-sim: HiF8 pseudo-quantize SWA KV before direct store.
+                kv = pseudo_quantize_hif8_per_tensor_fixed_scale(kv, scale=8.0)
             DeviceOperator.dsa_kv_compress_scatter(swa_kv_cache, kv, swa_prefill_metadata.slot_mapping)
 
         # Experimental: pseudo-quantize Q before sparse attention. The output
         # remains bf16 so the existing attention kernel needs no change.
         if (
-            self.compress_ratio == 4 and self.enable_q_pseudo_quant
-        ) or (
-            self.compress_ratio == 128 and self.enable_q_pseudo_quant_c128
+            (self.compress_ratio == 4 and self.enable_q_pseudo_quant)
+            or (self.compress_ratio == 128 and self.enable_q_pseudo_quant_c128)
+            or (self.compress_ratio <= 1 and self.enable_q_pseudo_quant_swa)
         ):
-            logger.info_once(f"[prefill][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_q_pseudo_quant:{self.enable_q_pseudo_quant}, enable_q_pseudo_quant_c128:{self.enable_q_pseudo_quant_c128}")
+            logger.info_once(
+                "[prefill] q HiF8: ratio=%s c4=%s c128=%s swa=%s",
+                self.compress_ratio,
+                self.enable_q_pseudo_quant,
+                self.enable_q_pseudo_quant_c128,
+                self.enable_q_pseudo_quant_swa,
+            )
             q = pseudo_quantize_hif8_per_tensor_fixed_scale(q, scale=8.0)
 
         attn_op = DeviceOperator.get_dsa_sparse_attn_op()
@@ -2140,6 +2183,22 @@ class AscendDSAImpl(DSAAttentionImpl):
         DeviceOperator.add_dsa_sparse_attn_extra_kwargs(extra_attn_kwargs, cu_seqlens_ori_kv=actual_seq_lengths_query)
 
         if self.compress_ratio <= 1:
+            # bf16-sim: pure-SWA layers must also use the Triton kernel (the
+            # ascend-c op requires the 640B packed layout). cmp_ratio=1 mode.
+            if self.kv_cache_bf16_sim:
+                return _dsa_triton_prefill(
+                    q=q,
+                    ori_kv=swa_kv_cache,
+                    ori_block_table=swa_prefill_metadata.block_table,
+                    cu_seqlens_q=actual_seq_lengths_query,
+                    seqused_kv=actual_seq_lengths_key,
+                    sinks=self.attn_sink,
+                    softmax_scale=self.softmax_scale,
+                    compress_ratio=max(self.compress_ratio, 1),
+                    ori_block_size=swa_prefill_metadata.block_size,
+                    ori_window_size=self.window_size,
+                    max_model_len=self.vllm_config.model_config.max_model_len,
+                )
             return attn_op(
                 q,
                 ori_kv=swa_kv_cache,
@@ -2514,16 +2573,25 @@ class AscendDSAImpl(DSAAttentionImpl):
             )
 
             # swa exec kv
+            if self.kv_cache_bf16_sim:
+                # bf16-sim: HiF8 pseudo-quantize SWA KV before direct store.
+                kv = pseudo_quantize_hif8_per_tensor_fixed_scale(kv, scale=8.0)
             DeviceOperator.dsa_kv_compress_scatter(swa_kv_cache, kv, swa_decode_metadata.slot_mapping)
 
         # Experimental: pseudo-quantize Q before sparse attention. The output
         # remains bf16 so the existing attention kernel needs no change.
         if (
-            self.compress_ratio == 4 and self.enable_q_pseudo_quant
-        ) or (
-            self.compress_ratio == 128 and self.enable_q_pseudo_quant_c128
+            (self.compress_ratio == 4 and self.enable_q_pseudo_quant)
+            or (self.compress_ratio == 128 and self.enable_q_pseudo_quant_c128)
+            or (self.compress_ratio <= 1 and self.enable_q_pseudo_quant_swa)
         ):
-            logger.info_once(f"[decode][开始进行q hif8伪量化]compress_ratio :{self.compress_ratio}, enable_q_pseudo_quant:{self.enable_q_pseudo_quant}, enable_q_pseudo_quant_c128:{self.enable_q_pseudo_quant_c128}")
+            logger.info_once(
+                "[decode] q HiF8: ratio=%s c4=%s c128=%s swa=%s",
+                self.compress_ratio,
+                self.enable_q_pseudo_quant,
+                self.enable_q_pseudo_quant_c128,
+                self.enable_q_pseudo_quant_swa,
+            )
             q = pseudo_quantize_hif8_per_tensor_fixed_scale(q, scale=8.0)
 
         if self.compress_ratio > 1:
@@ -2686,6 +2754,7 @@ class AscendDSAImpl(DSAAttentionImpl):
             use_triton_decode
             or self.enable_dsa_triton_decode
             or self.enable_dsa_triton_decode_c128
+            or (self.compress_ratio <= 1 and self.kv_cache_bf16_sim)
         )
         _log_key = (self.compress_ratio, "triton" if _dsa_triton else "ascend-c")
         if _log_key not in _DSA_TRITON_DECODE_LOGGED:
@@ -2708,7 +2777,22 @@ class AscendDSAImpl(DSAAttentionImpl):
             )
             _DSA_TRITON_DECODE_LOGGED.add(_log_key)
 
-        if self.compress_ratio <= 1:
+        if self.compress_ratio <= 1 and self.kv_cache_bf16_sim:
+            # bf16-sim: pure-SWA layers route to the Triton kernel
+            # (cmp_ratio=1); the ascend-c op requires the 640B packed layout.
+            attn_output = _dsa_triton_decode(
+                q,
+                ori_kv=swa_kv_cache,
+                ori_block_table=swa_decode_metadata.block_table,
+                seqused_kv=actual_seq_lengths_key,
+                sinks=self.attn_sink,
+                softmax_scale=self.softmax_scale,
+                compress_ratio=max(self.compress_ratio, 1),
+                ori_block_size=swa_decode_metadata.block_size,
+                ori_window_size=self.window_size,
+                max_model_len=self.vllm_config.model_config.max_model_len,
+            )
+        elif self.compress_ratio <= 1:
             attn_output = attn_op(
                 q,
                 ori_kv=swa_kv_cache,
@@ -2747,7 +2831,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                 )
             else:
                 if self.enable_dsa_triton_decode:
-                    logger.info_once(f"enable_dsa_triton_decode, compress_ratio = 4")
+                    logger.info_once("enable_dsa_triton_decode, compress_ratio = 4")
                     attn_output = _dsa_triton_decode(
                         q,
                         ori_kv=swa_kv_cache,
@@ -2807,7 +2891,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                 )
             else:
                 if self.enable_dsa_triton_decode_c128:
-                    logger.info_once(f"enable_dsa_triton_decode_c128, compress_ratio = 128")
+                    logger.info_once("enable_dsa_triton_decode_c128, compress_ratio = 128")
                     attn_output = _dsa_triton_decode(
                         q,
                         ori_kv=swa_kv_cache,

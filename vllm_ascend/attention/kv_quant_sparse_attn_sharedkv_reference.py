@@ -51,7 +51,6 @@ The three compute modes are selected by ``cmp_ratio``:
 from __future__ import annotations
 
 import math
-from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -59,7 +58,6 @@ import torch.nn.functional as F
 from vllm_ascend.attention.pseudo_quant import (
     pseudo_quantize_hif8_per_tensor_fixed_scale,
 )
-
 
 # ---------------------------------------------------------------------------
 # FP8 dequantization helpers
@@ -265,8 +263,8 @@ def _flash_attention_with_sink(
     k: torch.Tensor,
     v: torch.Tensor,
     scale: float,
-    mask: Optional[torch.Tensor] = None,
-    sink: Optional[torch.Tensor] = None,
+    mask: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Plain attention ``softmax(Q K^T scale) V`` with an optional learnable sink.
 
@@ -331,8 +329,8 @@ def _attend_single_query(
     k: torch.Tensor,
     v: torch.Tensor,
     scale: float,
-    mask: Optional[torch.Tensor] = None,
-    sink: Optional[torch.Tensor] = None,
+    mask: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attention for a single query token.
 
@@ -358,19 +356,19 @@ def _attend_single_query(
 def kv_quant_sparse_attn_sharedkv_pytorch(
     q: torch.Tensor,
     kv_quant_mode: int = 1,
-    ori_kv: Optional[torch.Tensor] = None,
-    cmp_kv: Optional[torch.Tensor] = None,
-    ori_sparse_indices: Optional[torch.Tensor] = None,
-    cmp_sparse_indices: Optional[torch.Tensor] = None,
-    ori_block_table: Optional[torch.Tensor] = None,
-    cmp_block_table: Optional[torch.Tensor] = None,
-    cu_seqlens_q: Optional[torch.Tensor] = None,
-    cu_seqlens_ori_kv: Optional[torch.Tensor] = None,
-    cu_seqlens_cmp_kv: Optional[torch.Tensor] = None,
-    seqused_q: Optional[torch.Tensor] = None,
-    seqused_kv: Optional[torch.Tensor] = None,
-    sinks: Optional[torch.Tensor] = None,
-    metadata: Optional[torch.Tensor] = None,
+    ori_kv: torch.Tensor | None = None,
+    cmp_kv: torch.Tensor | None = None,
+    ori_sparse_indices: torch.Tensor | None = None,
+    cmp_sparse_indices: torch.Tensor | None = None,
+    ori_block_table: torch.Tensor | None = None,
+    cmp_block_table: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_ori_kv: torch.Tensor | None = None,
+    cu_seqlens_cmp_kv: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    seqused_kv: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    metadata: torch.Tensor | None = None,
     tile_size: int = 0,
     rope_head_dim: int = 0,
     softmax_scale: float = 0.0,
@@ -382,6 +380,9 @@ def kv_quant_sparse_attn_sharedkv_pytorch(
     layout_q: str = "BSND",
     layout_kv: str = "PA_ND",
     return_softmax_lse: bool = False,
+    bf16_cache: bool = False,
+    enable_hif8: bool = True,
+    hif8_scale: float = 8.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """PyTorch reference for ``kv_quant_sparse_attn_sharedkv``.
 
@@ -430,6 +431,27 @@ def kv_quant_sparse_attn_sharedkv_pytorch(
         True (matching the op's InferShape: False -> shape ``[0]``); when True the
         reference returns a best-effort lse that is NOT numerically validated.
     """
+    if bf16_cache:
+        if return_softmax_lse:
+            raise NotImplementedError("BF16 simulation reference does not return LSE")
+        return _bf16_cache_reference(
+            q,
+            ori_kv,
+            ori_block_table,
+            seqused_kv,
+            sinks,
+            softmax_scale,
+            cmp_ratio,
+            cmp_kv,
+            cmp_block_table,
+            cmp_sparse_indices,
+            cu_seqlens_q,
+            layout_q,
+            ori_win_left,
+            ori_win_right,
+            enable_hif8,
+            hif8_scale,
+        ), q.new_empty((0,))
     # ---- Attribute validation (mirrors host check, op-fixed values only). ----
     if kv_quant_mode != 1:
         raise ValueError(f"kv_quant_mode only support 1, got {kv_quant_mode}")
@@ -668,10 +690,8 @@ def _naive_sink_attention(q, k, v, scale, sink):
     """Independent reference: treat sink as a virtual KV token whose score is the
     constant ``sink[n]`` (not Q@K) and whose value is 0. Used to cross-check the
     Flash-style sink implementation above."""
-    import torch.nn.functional as F
 
     T, N, D = q.shape
-    S = k.shape[0]
     scores = (q.float() @ k.float().transpose(-2, -1)) * scale  # [T, N, S]
     # Append a virtual column with score == sink[n] (broadcast over T) and an
     # extra zero value row.
@@ -822,3 +842,82 @@ if __name__ == "__main__":
     assert max_err_d < 0.05, f"cmp causal bound mismatch: {max_err_d}"
 
     print("self-test passed.")
+
+
+def _bf16_cache_reference(
+    q,
+    ori_kv,
+    ori_block_table,
+    seqused_kv,
+    sinks,
+    softmax_scale,
+    cmp_ratio,
+    cmp_kv,
+    cmp_block_table,
+    cmp_sparse_indices,
+    cu_seqlens_q,
+    layout_q,
+    ori_win_left,
+    ori_win_right,
+    enable_hif8,
+    hif8_scale,
+):
+    """Materialized FP32 oracle for BF16 cache simulation (CPU recommended).
+
+    Input caches already contain the write-time quantize/dequantize results.
+    Compressed K/V undergo HiF8(1) compute conversion even when P is not quantized.
+    Joint rowmax includes SWA, compressed tokens and the unquantized sink.
+    HiF8 applies to both real-token branches, before their shared denominator.
+    """
+    if cmp_ratio not in (1, 4, 128):
+        raise ValueError("cmp_ratio must be 1, 4 or 128")
+    for cache in (ori_kv, cmp_kv) if cmp_ratio > 1 else (ori_kv,):
+        if cache is None or cache.dtype != torch.bfloat16 or cache.shape[-2:] != (1, 512):
+            raise ValueError("BF16 simulation requires [blocks, block_size, 1, 512] bfloat16 caches")
+    if hif8_scale <= 0:
+        raise ValueError("hif8_scale must be positive")
+    original_shape = q.shape
+    if layout_q == "BSND":
+        batch, tokens = q.shape[:2]
+        cu_seqlens_q = torch.arange(batch + 1, device=q.device) * tokens
+        q = q.flatten(0, 1)
+    elif layout_q != "TND" or cu_seqlens_q is None:
+        raise ValueError("Expected BSND or TND with cu_seqlens_q")
+    indices = None if cmp_sparse_indices is None else cmp_sparse_indices.reshape(q.shape[0], -1)
+
+    def gather(cache, table, positions):
+        block_size = cache.shape[1]
+        rows = table[positions // block_size].long() * block_size + positions % block_size
+        return cache.reshape(-1, 512).index_select(0, rows.long()).float()
+
+    out = torch.empty_like(q)
+    for b in range(seqused_kv.numel()):
+        start, end = int(cu_seqlens_q[b]), int(cu_seqlens_q[b + 1])
+        kv_len = int(seqused_kv[b])
+        for token in range(start, end):
+            anchor = kv_len - (end - start) + token - start
+            positions = torch.arange(
+                max(0, anchor - ori_win_left), min(kv_len, anchor + ori_win_right + 1), device=q.device
+            )
+            values = gather(ori_kv, ori_block_table[b], positions)
+            limit = (anchor + 1) // cmp_ratio
+            if cmp_ratio == 4:
+                if indices is None:
+                    raise ValueError("cmp_ratio=4 requires sparse indices")
+                selected = indices[token]
+                selected = selected[(selected >= 0) & (selected < limit)]
+            elif cmp_ratio == 128:
+                selected = torch.arange(limit, device=q.device)
+            if cmp_ratio > 1:
+                compressed = gather(cmp_kv, cmp_block_table[b], selected)
+                compressed = pseudo_quantize_hif8_per_tensor_fixed_scale(compressed, scale=1.0)
+                values = torch.cat((values, compressed))
+            scores = (q[token].float() @ values.T) * softmax_scale
+            sink = torch.zeros(q.shape[1], device=q.device) if sinks is None else sinks.float()
+            rowmax = torch.maximum(scores.amax(-1), sink)
+            weights = torch.exp(scores - rowmax[:, None])
+            if enable_hif8:
+                weights = pseudo_quantize_hif8_per_tensor_fixed_scale(weights, scale=hif8_scale)
+            denominator = weights.sum(-1) + torch.exp(sink - rowmax)
+            out[token] = ((weights @ values) / denominator[:, None]).to(q.dtype)
+    return out.reshape(original_shape)

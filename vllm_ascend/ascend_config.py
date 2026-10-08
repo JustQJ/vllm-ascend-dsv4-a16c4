@@ -173,6 +173,11 @@ class AscendConfig:
         self.enable_q_pseudo_quant = bool(additional_config.get("enable_q_pseudo_quant", False))
         # Pseudo-quantize q (hif8) on compress_ratio==128 layers.
         self.enable_q_pseudo_quant_c128 = bool(additional_config.get("enable_q_pseudo_quant_c128", False))
+        # Pseudo-quantize q (hif8) on pure-SWA (compress_ratio<=1) layers.
+        # Orthogonal to VLLM_ASCEND_KV_CACHE_BF16_SIM: the q round-trip
+        # returns bf16 before attention, so this also applies under the
+        # current MXFP8 cache mode.
+        self.enable_q_pseudo_quant_swa = bool(additional_config.get("enable_q_pseudo_quant_swa", False))
         self.kv_pseudo_quant_block_size = int(additional_config.get("kv_pseudo_quant_block_size", 32))
         # Simulated storage dtype of the per-block KV scales: "bfloat16"
         # (default) or "float8_e4m3fn" (alias "e4m3"/"fp8_e4m3"). Combined

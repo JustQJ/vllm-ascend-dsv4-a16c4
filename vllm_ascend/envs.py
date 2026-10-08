@@ -113,9 +113,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Enable the experimental DeepSeek-V4 DSA Triton decode path. This is
     # disabled by default. Valid values are 0 (disabled) and 1 (enabled);
     # this is not sensitive.
-    "VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE": lambda: bool(
-        int(os.getenv("VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE", "0"))
-    ),
+    "VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE": lambda: bool(int(os.getenv("VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE", "0"))),
     # Directory containing decode_c4_triton.py for the experimental DSA
     # Triton decode path. The default is unset; this is not sensitive.
     "VLLM_ASCEND_DSA_TRITON_KERNEL_PATH": lambda: os.getenv("VLLM_ASCEND_DSA_TRITON_KERNEL_PATH", None),
@@ -125,6 +123,17 @@ env_variables: dict[str, Callable[[], Any]] = {
     # captured). Covers both decode and prefill. See
     # vllm_ascend/compilation/breakable_acl_graph.py.
     "VLLM_ASCEND_ATTN_EAGER_BREAK": lambda: bool(int(os.getenv("VLLM_ASCEND_ATTN_EAGER_BREAK", "0"))),
+    # Master switch for the C4A8-DSA full-pseudo-quantization simulation
+    # (hif8_c4a8_dsa.md). When enabled: SWA KV is HiF8(8.0) pseudo-quantized
+    # before being written, cmp KV keeps its FP4 pseudo-quantization, P HiF8
+    # covers the SWA branch too, and the KV cache is stored directly as bf16
+    # [num_blocks, block_size, 1, 512] (the 640B packed/e8m0/pad layout is
+    # bypassed). Default 0 (disabled); all-off is bit-identical to the current
+    # chain. Requires the all-Triton DSA attention switches
+    # (enable_dsa_triton_decode/prefill + *_c128); mutually exclusive with
+    # VLLM_ASCEND_ENABLE_DSA_TRITON_DECODE and the ascend-c attention path.
+    # Valid values: 0 or 1; not sensitive. A5 precision simulation only.
+    "VLLM_ASCEND_KV_CACHE_BF16_SIM": lambda: bool(int(os.getenv("VLLM_ASCEND_KV_CACHE_BF16_SIM", "0"))),
 }
 
 # end-env-vars-definition

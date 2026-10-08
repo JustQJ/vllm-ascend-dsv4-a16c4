@@ -20,8 +20,10 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 import torch_npu
+from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend import envs
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.mxfp_compat import (
     FLOAT8_E8M0FNU_DTYPE,
@@ -33,7 +35,6 @@ from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
-from vllm.logger import logger
 
 DSA_COMPRESSOR_SLOT_MAPPING_FLAT = 1
 DSA_COMPRESSOR_SLOT_MAPPING_BLOCK_OFFSET = 2
@@ -1294,7 +1295,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def dsa_kv_compress_scatter(cache, x, slot_mapping):
         """Scatter KV into cache with fused quantization+compression.
         A5: kv_compress_epilog handles quant/compress/scatter internally.
-        Input x is unquantized bf16; cache shape is [..., head_dim]."""
+        Input x is unquantized bf16; cache shape is [..., head_dim].
+
+        bf16-sim mode (VLLM_ASCEND_KV_CACHE_BF16_SIM=1): the caller already
+        pseudo-quantized x, so store it directly with a plain scatter (flat
+        slot ids index cache.view(-1, 1, head_dim)) and skip the MXFP8
+        packing inside kv_compress_epilog entirely.
+        """
+        if envs.VLLM_ASCEND_KV_CACHE_BF16_SIM:
+            # Built-in CANN scatter skips negative (padding) flat slots.
+            # ScatterNdUpdateV2 is not shipped in the A5 custom-op library.
+            torch_npu.npu_scatter_nd_update_(
+                cache.view(-1, cache.shape[-1]), slot_mapping.view(-1, 1), x.view(-1, x.shape[-1])
+            )
+            return
         torch.ops._C_ascend.kv_compress_epilog(
             kv_compress_cache=cache.view(-1, 1, cache.shape[-1]),
             x=x.view(-1, x.shape[-1]),
@@ -1312,7 +1326,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         """Quantize indexer query. A5: fp8 quant, no extra scale conversion."""
         logger.info_once(f"indexer_quantize_query before quant q.dtype:{q.dtype}")
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-        logger.info_once(f"indexer_quantize_query after quant q_quant.dtype:{q_quant.dtype}, q_scale.dtype:{q_scale.dtype}")
+        logger.info_once(
+            f"indexer_quantize_query after quant q_quant.dtype:{q_quant.dtype}, q_scale.dtype:{q_scale.dtype}"
+        )
         return q_quant, q_scale
 
     @staticmethod

@@ -20,6 +20,7 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.attention.abstract import DSAAttentionImpl
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -175,13 +176,20 @@ class DSAAttention(nn.Module, AttentionLayerBase):
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         if self.compress_ratio <= 1:  # SWA part. Allocated separately as DeepseekV4SWACache.
             return None
+        # bf16-sim (C4A8-DSA): natural 512-dim bf16 pages instead of 640B
+        # packed fp8 pages for the compressed KV pool as well.
+        bf16_sim = bool(ascend_envs.VLLM_ASCEND_KV_CACHE_BF16_SIM)
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, vllm_config.model_config)
-        if get_ascend_device_type() in {AscendDeviceType.A5}:
+        if bf16_sim:
+            kv_cache_dtype = torch.bfloat16
+        if get_ascend_device_type() in {AscendDeviceType.A5} and not bf16_sim:
             kv_cache_dtype = torch.float8_e4m3fn
             vllm_config.cache_config.cache_dtype = "float8_e4m3fn"
 
         cached_head_size = (
-            (self.head_size + 128) if get_ascend_device_type() in {AscendDeviceType.A5} else self.head_size
+            (self.head_size + 128)
+            if get_ascend_device_type() in {AscendDeviceType.A5} and not bf16_sim
+            else self.head_size
         )
         return AscendMLAAttentionSpec(
             block_size=DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0],
@@ -190,5 +198,5 @@ class DSAAttention(nn.Module, AttentionLayerBase):
             dtype=kv_cache_dtype,
             model_version="deepseek_v4",
             compress_ratio=self.compress_ratio,
-            cache_dtype_str=vllm_config.cache_config.cache_dtype,
+            cache_dtype_str="bfloat16" if bf16_sim else vllm_config.cache_config.cache_dtype,
         )

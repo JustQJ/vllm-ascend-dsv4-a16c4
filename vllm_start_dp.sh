@@ -53,3 +53,9 @@ vllm serve /mnt/share/weight/DeepSeek-V4-Flash \
   # --enforce-eager \
   # --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
        
+
+# C4A8 BF16-cache simulation (off by default):
+# export VLLM_ASCEND_KV_CACHE_BF16_SIM=1
+# Optional additional_config: enable_q_pseudo_quant_swa=true
+# P scale sweep: export VLLM_ASCEND_DSA_TRITON_HIF8_SCALE=1.0
+# See docs/source/developer_guide/dsa_bf16_sim.md for requirements and validation.

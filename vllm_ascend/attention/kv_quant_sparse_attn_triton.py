@@ -30,11 +30,10 @@ Design goals (driven by the "must be graph-capturable" requirement):
   learnable sink seeded Flash max (``m0=sink, s0=1``), and the A8C4 HiF8
   pseudo-quantization of ``exp_scores`` (fixed scale 8.0) are all reproduced.
 
-Numerical note: the reference applies HiF8 to the *fully-materialized*
-``exp(score - rowmax)`` tensor, whereas this kernel applies HiF8 per inner
-tile inside online softmax (HiF8 is elementwise with a *fixed* scale, so it
-commutes with the running-max rescale only up to HiF8 quantization error).
-For decode (small S) the two agree to within HiF8 precision.
+With HiF8 enabled, a first pass computes the joint global row maximum;
+a second pass quantizes exp scores on that fixed scale. HiF8 rounding does
+not commute with online-softmax rescaling. BF16 simulation additionally
+quantizes the SWA exp scores and loads already-quantized KV without decoding.
 
 Inputs mirror the reference / NPU op so callers can switch between
 ``attn_op``, the pytorch reference, and this triton kernel with minimal glue.
@@ -49,6 +48,8 @@ import triton
 import triton.language as tl
 from vllm.logger import logger
 
+from vllm_ascend import envs
+
 # Packed-KV layout constants (kernel-fixed, see reference docstring).
 NOPE_DIM = 448
 ROPE_DIM = 64
@@ -59,6 +60,12 @@ ROPE_BYTES = ROPE_DIM * 2  # 128
 NOPE_BYTES = NOPE_DIM  # 448
 SCALE_BYTES = SCALE_DIM  # 7
 SCALE_OFFSET = ROPE_BYTES + NOPE_BYTES  # 576
+
+# bf16-sim mode (VLLM_ASCEND_KV_CACHE_BF16_SIM=1): the KV pool is a plain
+# [num_blocks, block_size, 1, 512] bf16 tensor ([nope(448) | rope(64)]
+# contiguous per token, pseudo-quantized at write time). The kernel takes the
+# BF16_CACHE=True branch: no packed scale decode; compressed K/V are converted
+# to HiF8(1) for compute. HiF8 exp-score quantization also covers the SWA band.
 
 
 @triton.jit
@@ -102,12 +109,28 @@ def _e8m0_decode(scale_fp8):
 def _tile_score(
     q_nope,  # [NOPE_DIM] fp32
     q_rope,  # [ROPE_DIM] fp32
-    Nope_ptr, Rope_ptr, Scale_ptr, BT_ptr,
-    seq, t, j_start, valid_lo, valid_hi, softmax_scale_val,
-    stride_nope, stride_rope, stride_scale, stride_bt,
-    BLOCK_N: tl.constexpr, NOPE_DIM: tl.constexpr, ROPE_DIM: tl.constexpr,
-    SCALE_DIM: tl.constexpr, TILE_SIZE: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+    Nope_ptr,
+    Rope_ptr,
+    Scale_ptr,
+    BT_ptr,
+    seq,
+    t,
+    j_start,
+    valid_lo,
+    valid_hi,
+    softmax_scale_val,
+    stride_nope,
+    stride_rope,
+    stride_scale,
+    stride_bt,
+    BLOCK_N: tl.constexpr,
+    NOPE_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    SCALE_DIM: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
     IS_CMP_HIF8: tl.constexpr,
+    BF16_CACHE: tl.constexpr,
 ):
     """Load one contiguous KV tile, dequant, and compute Q@K^T*scale.
 
@@ -133,18 +156,25 @@ def _tile_score(
         Rope_ptr + row[:, None] * stride_rope + offs_rope[None, :],
         mask=valid[:, None], other=0.0,
     ).to(tl.float32)
-    scale_fp8 = tl.load(
-        Scale_ptr + row[:, None] * stride_scale + tl.arange(0, SCALE_DIM)[None, :],
-        mask=valid[:, None], other=0.0,
-    )
-    scale_fp32 = _e8m0_decode(scale_fp8)
-    scale_per_dim = tl.reshape(
-        tl.broadcast_to(scale_fp32[:, :, None], (BLOCK_N, SCALE_DIM, TILE_SIZE)),
-        (BLOCK_N, NOPE_DIM),
-    )
-    nope_dequant = nope * scale_per_dim
+    if BF16_CACHE:
+        # BF16 cache holds the FP4 round-trip result for compressed tokens.
+        # Skip packed scale decode; apply compute-format rounding below.
+        nope_dequant = nope
+    else:
+        scale_fp8 = tl.load(
+            Scale_ptr + row[:, None] * stride_scale + tl.arange(0, SCALE_DIM)[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        scale_fp32 = _e8m0_decode(scale_fp8)
+        scale_per_dim = tl.reshape(
+            tl.broadcast_to(scale_fp32[:, :, None], (BLOCK_N, SCALE_DIM, TILE_SIZE)),
+            (BLOCK_N, NOPE_DIM),
+        )
+        nope_dequant = nope * scale_per_dim
     if IS_CMP_HIF8:
-        # compressor KV: hif8 pseudo-quantize the dequanted value (scale=1, fixed).
+        # Convert dequantized compressed K/V to the HiF8 compute format.
+        # BF16 simulation always models this conversion, independently of P.
         nope_dequant = _hif8_quant(nope_dequant, 1.0)
         rope = _hif8_quant(rope, 1.0)
     nope_score = tl.sum(q_nope[None, :] * nope_dequant, axis=1)
@@ -156,13 +186,30 @@ def _tile_score(
 
 @triton.jit
 def _cmp4_token_score(
-    q_nope, q_rope,
-    Nope_ptr, Rope_ptr, Scale_ptr, BT_ptr, Idx_ptr,
-    seq, q_tok, k, valid_hi, softmax_scale_val,
-    stride_nope, stride_rope, stride_scale, stride_bt,
-    NOPE_DIM: tl.constexpr, ROPE_DIM: tl.constexpr, SCALE_DIM: tl.constexpr,
-    TILE_SIZE: tl.constexpr, TOPK: tl.constexpr, CMP_BLOCK_SIZE: tl.constexpr,
+    q_nope,
+    q_rope,
+    Nope_ptr,
+    Rope_ptr,
+    Scale_ptr,
+    BT_ptr,
+    Idx_ptr,
+    seq,
+    q_tok,
+    k,
+    valid_hi,
+    softmax_scale_val,
+    stride_nope,
+    stride_rope,
+    stride_scale,
+    stride_bt,
+    NOPE_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    SCALE_DIM: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    TOPK: tl.constexpr,
+    CMP_BLOCK_SIZE: tl.constexpr,
     ENABLE_HIF8: tl.constexpr,
+    BF16_CACHE: tl.constexpr,
 ):
     """Load one cmp_ratio=4 top-k token (scalar), dequant, compute its score.
 
@@ -180,17 +227,24 @@ def _cmp4_token_score(
     row = phys_block * CMP_BLOCK_SIZE + block_offset
     nope = tl.load(Nope_ptr + row * stride_nope + offs_nope, mask=valid, other=0.0).to(tl.float32)
     rope = tl.load(Rope_ptr + row * stride_rope + offs_rope, mask=valid, other=0.0).to(tl.float32)
-    scale_fp8 = tl.load(
-        Scale_ptr + row * stride_scale + tl.arange(0, SCALE_DIM), mask=valid, other=0.0,
-    )
-    scale_fp32 = _e8m0_decode(scale_fp8)
-    scale_per_dim = tl.reshape(
-        tl.broadcast_to(tl.reshape(scale_fp32, (SCALE_DIM, 1)), (SCALE_DIM, TILE_SIZE)),
-        (NOPE_DIM,),
-    )
-    nope_dequant = nope * scale_per_dim
-    if ENABLE_HIF8:
-        # compressor KV (cmp4): hif8 pseudo-quantize the dequanted value (scale=1, fixed).
+    if BF16_CACHE:
+        # BF16 cache holds FP4 round-trip values without packed scale metadata.
+        nope_dequant = nope
+    else:
+        scale_fp8 = tl.load(
+            Scale_ptr + row * stride_scale + tl.arange(0, SCALE_DIM),
+            mask=valid,
+            other=0.0,
+        )
+        scale_fp32 = _e8m0_decode(scale_fp8)
+        scale_per_dim = tl.reshape(
+            tl.broadcast_to(tl.reshape(scale_fp32, (SCALE_DIM, 1)), (SCALE_DIM, TILE_SIZE)),
+            (NOPE_DIM,),
+        )
+        nope_dequant = nope * scale_per_dim
+    if BF16_CACHE or ENABLE_HIF8:
+        # Convert dequantized compressed K/V to the HiF8 compute format.
+        # BF16 simulation always models this conversion, independently of P.
         nope_dequant = _hif8_quant(nope_dequant, 1.0)
         rope = _hif8_quant(rope, 1.0)
     nope_score = tl.sum(q_nope * nope_dequant, axis=0)
@@ -246,6 +300,7 @@ def _dsa_decode_kernel(
     BLOCK_N: tl.constexpr,
     HIF8_SCALE: tl.constexpr,
     ENABLE_HIF8: tl.constexpr,
+    BF16_CACHE: tl.constexpr,
     IS_PREFILL: tl.constexpr,
 ):
     q_tok = tl.program_id(0)
@@ -296,21 +351,59 @@ def _dsa_decode_kernel(
         m_final = sink
         for t in range(MAX_ORI_TILES):
             score, _, _, _ = _tile_score(
-                q_nope, q_rope, OriNope_ptr, OriRope_ptr, OriScale_ptr, OriBT_ptr,
-                seq, t, swa_start, swa_start, ori_valid_hi, softmax_scale_val,
-                stride_ori_nope, stride_ori_rope, stride_ori_scale, stride_ori_bt,
-                BLOCK_N, NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, BLOCK_SIZE,
+                q_nope,
+                q_rope,
+                OriNope_ptr,
+                OriRope_ptr,
+                OriScale_ptr,
+                OriBT_ptr,
+                seq,
+                t,
+                swa_start,
+                swa_start,
+                ori_valid_hi,
+                softmax_scale_val,
+                stride_ori_nope,
+                stride_ori_rope,
+                stride_ori_scale,
+                stride_ori_bt,
+                BLOCK_N,
+                NOPE_DIM,
+                ROPE_DIM,
+                SCALE_DIM,
+                TILE_SIZE,
+                BLOCK_SIZE,
                 IS_CMP_HIF8=False,
+                BF16_CACHE=BF16_CACHE,
             )
             m_final = tl.maximum(m_final, tl.max(score, axis=0))
         if CMP_RATIO == 4:
             for k in range(TOPK):
                 score, _, _, _ = _cmp4_token_score(
-                    q_nope, q_rope, CmpNope_ptr, CmpRope_ptr, CmpScale_ptr, CmpBT_ptr, CmpIdx_ptr,
-                    seq, q_tok, k, cmp4_valid_hi, softmax_scale_val,
-                    stride_cmp_nope, stride_cmp_rope, stride_cmp_scale, stride_cmp_bt,
-                    NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, TOPK, CMP_BLOCK_SIZE,
+                    q_nope,
+                    q_rope,
+                    CmpNope_ptr,
+                    CmpRope_ptr,
+                    CmpScale_ptr,
+                    CmpBT_ptr,
+                    CmpIdx_ptr,
+                    seq,
+                    q_tok,
+                    k,
+                    cmp4_valid_hi,
+                    softmax_scale_val,
+                    stride_cmp_nope,
+                    stride_cmp_rope,
+                    stride_cmp_scale,
+                    stride_cmp_bt,
+                    NOPE_DIM,
+                    ROPE_DIM,
+                    SCALE_DIM,
+                    TILE_SIZE,
+                    TOPK,
+                    CMP_BLOCK_SIZE,
                     ENABLE_HIF8=ENABLE_HIF8,
+                    BF16_CACHE=BF16_CACHE,
                 )
                 m_final = tl.maximum(m_final, score)
         elif CMP_RATIO == 128:
@@ -318,15 +411,34 @@ def _dsa_decode_kernel(
             c128_hi = tl.minimum(cmp_len, cmp_excl_end) - 1
             for t in range(MAX_CMP_TILES):
                 score, _, _, _ = _tile_score(
-                    q_nope, q_rope, CmpNope_ptr, CmpRope_ptr, CmpScale_ptr, CmpBT_ptr,
-                    seq, t, 0, 0, c128_hi, softmax_scale_val,
-                    stride_cmp_nope, stride_cmp_rope, stride_cmp_scale, stride_cmp_bt,
-                    BLOCK_N, NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, CMP_BLOCK_SIZE,
-                    IS_CMP_HIF8=ENABLE_HIF8,
+                    q_nope,
+                    q_rope,
+                    CmpNope_ptr,
+                    CmpRope_ptr,
+                    CmpScale_ptr,
+                    CmpBT_ptr,
+                    seq,
+                    t,
+                    0,
+                    0,
+                    c128_hi,
+                    softmax_scale_val,
+                    stride_cmp_nope,
+                    stride_cmp_rope,
+                    stride_cmp_scale,
+                    stride_cmp_bt,
+                    BLOCK_N,
+                    NOPE_DIM,
+                    ROPE_DIM,
+                    SCALE_DIM,
+                    TILE_SIZE,
+                    CMP_BLOCK_SIZE,
+                    IS_CMP_HIF8=BF16_CACHE or ENABLE_HIF8,
+                    BF16_CACHE=BF16_CACHE,
                 )
                 m_final = tl.maximum(m_final, tl.max(score, axis=0))
-        # ---- Pass 2: weighted sum. Only compressor exp is hif8-quantized; ----
-        # the SWA band keeps full precision (hif8 applied to cmp exp only).
+        # ---- Pass 2: weighted sum with fixed global rowmax. ----
+        # BF16 simulation also rounds SWA exp; packed mode preserves its old path.
         # l_i is seeded with the sink term exp(sink - m_final) (NOT hif8'd). No
         # alpha rescale is needed: every tile shares the fixed m_final, so
         # exp(score - m_final) is already on the global scale.
@@ -335,15 +447,38 @@ def _dsa_decode_kernel(
         acc_rope = tl.zeros([ROPE_DIM], dtype=tl.float32)
         for t in range(MAX_ORI_TILES):
             score, nope_dequant, rope, valid = _tile_score(
-                q_nope, q_rope, OriNope_ptr, OriRope_ptr, OriScale_ptr, OriBT_ptr,
-                seq, t, swa_start, swa_start, ori_valid_hi, softmax_scale_val,
-                stride_ori_nope, stride_ori_rope, stride_ori_scale, stride_ori_bt,
-                BLOCK_N, NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, BLOCK_SIZE,
+                q_nope,
+                q_rope,
+                OriNope_ptr,
+                OriRope_ptr,
+                OriScale_ptr,
+                OriBT_ptr,
+                seq,
+                t,
+                swa_start,
+                swa_start,
+                ori_valid_hi,
+                softmax_scale_val,
+                stride_ori_nope,
+                stride_ori_rope,
+                stride_ori_scale,
+                stride_ori_bt,
+                BLOCK_N,
+                NOPE_DIM,
+                ROPE_DIM,
+                SCALE_DIM,
+                TILE_SIZE,
+                BLOCK_SIZE,
                 IS_CMP_HIF8=False,
+                BF16_CACHE=BF16_CACHE,
             )
-            # SWA band: keep full precision (no hif8); only compressor is quantized.
+            # SWA band: packed mode keeps full precision (no hif8); bf16-sim
+            # mode extends the HiF8 exp-score quantization to the SWA branch.
             # p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
-            p = tl.exp(score - m_final)
+            if BF16_CACHE:
+                p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
+            else:
+                p = tl.exp(score - m_final)
             p = tl.where(valid, p, 0.0)
             l_i = l_i + tl.sum(p, axis=0)
             acc_nope = acc_nope + tl.sum(p[:, None] * nope_dequant, axis=0)
@@ -351,11 +486,30 @@ def _dsa_decode_kernel(
         if CMP_RATIO == 4:
             for k in range(TOPK):
                 score, nope_dequant, rope, valid = _cmp4_token_score(
-                    q_nope, q_rope, CmpNope_ptr, CmpRope_ptr, CmpScale_ptr, CmpBT_ptr, CmpIdx_ptr,
-                    seq, q_tok, k, cmp4_valid_hi, softmax_scale_val,
-                    stride_cmp_nope, stride_cmp_rope, stride_cmp_scale, stride_cmp_bt,
-                    NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, TOPK, CMP_BLOCK_SIZE,
+                    q_nope,
+                    q_rope,
+                    CmpNope_ptr,
+                    CmpRope_ptr,
+                    CmpScale_ptr,
+                    CmpBT_ptr,
+                    CmpIdx_ptr,
+                    seq,
+                    q_tok,
+                    k,
+                    cmp4_valid_hi,
+                    softmax_scale_val,
+                    stride_cmp_nope,
+                    stride_cmp_rope,
+                    stride_cmp_scale,
+                    stride_cmp_bt,
+                    NOPE_DIM,
+                    ROPE_DIM,
+                    SCALE_DIM,
+                    TILE_SIZE,
+                    TOPK,
+                    CMP_BLOCK_SIZE,
                     ENABLE_HIF8=ENABLE_HIF8,
+                    BF16_CACHE=BF16_CACHE,
                 )
                 p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
                 p = tl.where(valid, p, 0.0)
@@ -367,11 +521,30 @@ def _dsa_decode_kernel(
             c128_hi = tl.minimum(cmp_len, cmp_excl_end) - 1
             for t in range(MAX_CMP_TILES):
                 score, nope_dequant, rope, valid = _tile_score(
-                    q_nope, q_rope, CmpNope_ptr, CmpRope_ptr, CmpScale_ptr, CmpBT_ptr,
-                    seq, t, 0, 0, c128_hi, softmax_scale_val,
-                    stride_cmp_nope, stride_cmp_rope, stride_cmp_scale, stride_cmp_bt,
-                    BLOCK_N, NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, CMP_BLOCK_SIZE,
-                    IS_CMP_HIF8=ENABLE_HIF8,
+                    q_nope,
+                    q_rope,
+                    CmpNope_ptr,
+                    CmpRope_ptr,
+                    CmpScale_ptr,
+                    CmpBT_ptr,
+                    seq,
+                    t,
+                    0,
+                    0,
+                    c128_hi,
+                    softmax_scale_val,
+                    stride_cmp_nope,
+                    stride_cmp_rope,
+                    stride_cmp_scale,
+                    stride_cmp_bt,
+                    BLOCK_N,
+                    NOPE_DIM,
+                    ROPE_DIM,
+                    SCALE_DIM,
+                    TILE_SIZE,
+                    CMP_BLOCK_SIZE,
+                    IS_CMP_HIF8=BF16_CACHE or ENABLE_HIF8,
+                    BF16_CACHE=BF16_CACHE,
                 )
                 p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
                 p = tl.where(valid, p, 0.0)
@@ -387,11 +560,30 @@ def _dsa_decode_kernel(
         acc_rope = tl.zeros([ROPE_DIM], dtype=tl.float32)
         for t in range(MAX_ORI_TILES):
             score, nope_dequant, rope, valid = _tile_score(
-                q_nope, q_rope, OriNope_ptr, OriRope_ptr, OriScale_ptr, OriBT_ptr,
-                seq, t, swa_start, swa_start, ori_valid_hi, softmax_scale_val,
-                stride_ori_nope, stride_ori_rope, stride_ori_scale, stride_ori_bt,
-                BLOCK_N, NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, BLOCK_SIZE,
+                q_nope,
+                q_rope,
+                OriNope_ptr,
+                OriRope_ptr,
+                OriScale_ptr,
+                OriBT_ptr,
+                seq,
+                t,
+                swa_start,
+                swa_start,
+                ori_valid_hi,
+                softmax_scale_val,
+                stride_ori_nope,
+                stride_ori_rope,
+                stride_ori_scale,
+                stride_ori_bt,
+                BLOCK_N,
+                NOPE_DIM,
+                ROPE_DIM,
+                SCALE_DIM,
+                TILE_SIZE,
+                BLOCK_SIZE,
                 IS_CMP_HIF8=False,
+                BF16_CACHE=BF16_CACHE,
             )
             m_block = tl.max(score, axis=0)
             m_new = tl.maximum(m_i, m_block)
@@ -405,11 +597,30 @@ def _dsa_decode_kernel(
         if CMP_RATIO == 4:
             for k in range(TOPK):
                 score, nope_dequant, rope, valid = _cmp4_token_score(
-                    q_nope, q_rope, CmpNope_ptr, CmpRope_ptr, CmpScale_ptr, CmpBT_ptr, CmpIdx_ptr,
-                    seq, q_tok, k, cmp4_valid_hi, softmax_scale_val,
-                    stride_cmp_nope, stride_cmp_rope, stride_cmp_scale, stride_cmp_bt,
-                    NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, TOPK, CMP_BLOCK_SIZE,
+                    q_nope,
+                    q_rope,
+                    CmpNope_ptr,
+                    CmpRope_ptr,
+                    CmpScale_ptr,
+                    CmpBT_ptr,
+                    CmpIdx_ptr,
+                    seq,
+                    q_tok,
+                    k,
+                    cmp4_valid_hi,
+                    softmax_scale_val,
+                    stride_cmp_nope,
+                    stride_cmp_rope,
+                    stride_cmp_scale,
+                    stride_cmp_bt,
+                    NOPE_DIM,
+                    ROPE_DIM,
+                    SCALE_DIM,
+                    TILE_SIZE,
+                    TOPK,
+                    CMP_BLOCK_SIZE,
                     ENABLE_HIF8=ENABLE_HIF8,
+                    BF16_CACHE=BF16_CACHE,
                 )
                 m_new = tl.maximum(m_i, score)
                 alpha = tl.exp(m_i - m_new)
@@ -424,11 +635,30 @@ def _dsa_decode_kernel(
             c128_hi = tl.minimum(cmp_len, cmp_excl_end) - 1
             for t in range(MAX_CMP_TILES):
                 score, nope_dequant, rope, valid = _tile_score(
-                    q_nope, q_rope, CmpNope_ptr, CmpRope_ptr, CmpScale_ptr, CmpBT_ptr,
-                    seq, t, 0, 0, c128_hi, softmax_scale_val,
-                    stride_cmp_nope, stride_cmp_rope, stride_cmp_scale, stride_cmp_bt,
-                    BLOCK_N, NOPE_DIM, ROPE_DIM, SCALE_DIM, TILE_SIZE, CMP_BLOCK_SIZE,
-                    IS_CMP_HIF8=ENABLE_HIF8,
+                    q_nope,
+                    q_rope,
+                    CmpNope_ptr,
+                    CmpRope_ptr,
+                    CmpScale_ptr,
+                    CmpBT_ptr,
+                    seq,
+                    t,
+                    0,
+                    0,
+                    c128_hi,
+                    softmax_scale_val,
+                    stride_cmp_nope,
+                    stride_cmp_rope,
+                    stride_cmp_scale,
+                    stride_cmp_bt,
+                    BLOCK_N,
+                    NOPE_DIM,
+                    ROPE_DIM,
+                    SCALE_DIM,
+                    TILE_SIZE,
+                    CMP_BLOCK_SIZE,
+                    IS_CMP_HIF8=BF16_CACHE or ENABLE_HIF8,
+                    BF16_CACHE=BF16_CACHE,
                 )
                 m_block = tl.max(score, axis=0)
                 m_new = tl.maximum(m_i, m_block)
@@ -476,6 +706,27 @@ def _packed_kv_views(kv_cache: torch.Tensor):
     # bitcast — triton-ascend's uint8 vector load returns zeros.
     scale = fp8_view[..., SCALE_OFFSET : SCALE_OFFSET + SCALE_DIM]  # [nb, bs, 7] fp8
     return nope, rope, scale
+
+
+def _bf16_kv_views(kv_cache: torch.Tensor):
+    """Return (nope, rope) bf16 views over a bf16-sim KV pool.
+
+    ``kv_cache`` is ``[num_blocks, block_size, 1, 512]`` bf16 storing
+    ``[nope(448) | rope(64)]`` contiguously per token (already pseudo-quantized
+    at write time). Zero-copy strided slices; consumed via the same
+    ``ptr + row * stride + offs`` addressing as the packed views.
+    """
+    nb, bs, one, dim = kv_cache.shape
+    assert kv_cache.dtype == torch.bfloat16, f"bf16-sim cache must be bfloat16, got {kv_cache.dtype}"
+    assert dim == HEAD_DIM, f"bf16-sim KV last dim must be {HEAD_DIM}, got {dim}"
+    assert one == 1
+    flat = kv_cache[:, :, 0, :]  # [nb, bs, 512] bf16
+    return flat[..., :NOPE_DIM], flat[..., NOPE_DIM:]
+
+
+def _use_kv_cache_bf16_sim() -> bool:
+    """Master switch for the C4A8 bf16-cache simulation (centralized envs)."""
+    return bool(envs.VLLM_ASCEND_KV_CACHE_BF16_SIM)
 
 
 def kv_quant_sparse_attn_triton_decode(
@@ -526,12 +777,15 @@ def kv_quant_sparse_attn_triton_decode(
         ``[num_q_tokens, H, 512]`` bf16 attention output.
     """
     _enable_hif8 = os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0"
+    bf16_cache = _use_kv_cache_bf16_sim()
     logger.info_once(
-        "[triton-dsa-decode] dispatch: cmp_ratio=%s ENABLE_HIF8=%s HIF8_SCALE=%s | cmp_kv value hif8(scale=1)=%s",
+        "[triton-dsa-decode] dispatch: cmp_ratio=%s ENABLE_HIF8=%s HIF8_SCALE=%s"
+        " | cmp_kv value hif8(scale=1)=%s | bf16_cache=%s",
         cmp_ratio,
         _enable_hif8,
         float(os.environ.get("VLLM_ASCEND_DSA_TRITON_HIF8_SCALE", "8.0")),
-        (cmp_ratio in (4, 128)) and _enable_hif8,
+        (cmp_ratio in (4, 128)) and (bf16_cache or _enable_hif8),
+        bf16_cache,
     )
     num_q_tokens, num_heads, head_dim = q.shape
     assert head_dim == HEAD_DIM, f"head_dim must be {HEAD_DIM}, got {head_dim}"
@@ -542,7 +796,11 @@ def kv_quant_sparse_attn_triton_decode(
     assert q.dtype == torch.bfloat16
     assert cmp_ratio in (1, 4, 128), f"cmp_ratio must be 1/4/128, got {cmp_ratio}"
 
-    ori_nope, ori_rope, ori_scale = _packed_kv_views(ori_kv)
+    if bf16_cache:
+        ori_nope, ori_rope = _bf16_kv_views(ori_kv)
+        ori_scale = ori_nope  # dummy; BF16_CACHE=True never reads Scale_ptr
+    else:
+        ori_nope, ori_rope, ori_scale = _packed_kv_views(ori_kv)
 
     if cmp_ratio == 1:
         # cmp tensors unused but kernel needs valid pointers; pass ori's.
@@ -553,7 +811,11 @@ def kv_quant_sparse_attn_triton_decode(
         max_cmp_tiles = 1
     else:
         assert cmp_kv is not None and cmp_block_table is not None
-        cmp_nope, cmp_rope, cmp_scale = _packed_kv_views(cmp_kv)
+        if bf16_cache:
+            cmp_nope, cmp_rope = _bf16_kv_views(cmp_kv)
+            cmp_scale = cmp_nope  # dummy; unused under BF16_CACHE=True
+        else:
+            cmp_nope, cmp_rope, cmp_scale = _packed_kv_views(cmp_kv)
         cmp_bt = cmp_block_table
         if cmp_ratio == 4:
             assert cmp_sparse_indices is not None
@@ -625,6 +887,7 @@ def kv_quant_sparse_attn_triton_decode(
         # production A8C4 behavior). Used to isolate attention-logic errors from
         # HiF8-application errors when bisecting against the ascend-c op.
         ENABLE_HIF8=os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0",
+        BF16_CACHE=bf16_cache,
         IS_PREFILL=False,
     )
     return out
@@ -673,12 +936,15 @@ def kv_quant_sparse_attn_triton_prefill(
         ``[num_q_tokens, H, 512]`` bf16 attention output.
     """
     _enable_hif8 = os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0"
+    bf16_cache = _use_kv_cache_bf16_sim()
     logger.info_once(
-        "[triton-dsa-prefill] dispatch: cmp_ratio=%s ENABLE_HIF8=%s HIF8_SCALE=%s | cmp_kv value hif8(scale=1)=%s",
+        "[triton-dsa-prefill] dispatch: cmp_ratio=%s ENABLE_HIF8=%s HIF8_SCALE=%s"
+        " | cmp_kv value hif8(scale=1)=%s | bf16_cache=%s",
         cmp_ratio,
         _enable_hif8,
         float(os.environ.get("VLLM_ASCEND_DSA_TRITON_HIF8_SCALE", "8.0")),
-        (cmp_ratio in (4, 128)) and _enable_hif8,
+        (cmp_ratio in (4, 128)) and (bf16_cache or _enable_hif8),
+        bf16_cache,
     )
     num_q_tokens, num_heads, head_dim = q.shape
     assert head_dim == HEAD_DIM, f"head_dim must be {HEAD_DIM}, got {head_dim}"
@@ -693,7 +959,11 @@ def kv_quant_sparse_attn_triton_prefill(
     q_tok_ids = torch.arange(num_q_tokens, device=q.device)
     q_seq = (torch.searchsorted(cu_seqlens_q, q_tok_ids, right=True) - 1).to(torch.int32)
 
-    ori_nope, ori_rope, ori_scale = _packed_kv_views(ori_kv)
+    if bf16_cache:
+        ori_nope, ori_rope = _bf16_kv_views(ori_kv)
+        ori_scale = ori_nope  # dummy; BF16_CACHE=True never reads Scale_ptr
+    else:
+        ori_nope, ori_rope, ori_scale = _packed_kv_views(ori_kv)
 
     if cmp_ratio == 1:
         cmp_nope, cmp_rope, cmp_scale = ori_nope, ori_rope, ori_scale
@@ -703,7 +973,11 @@ def kv_quant_sparse_attn_triton_prefill(
         max_cmp_tiles = 1
     else:
         assert cmp_kv is not None and cmp_block_table is not None
-        cmp_nope, cmp_rope, cmp_scale = _packed_kv_views(cmp_kv)
+        if bf16_cache:
+            cmp_nope, cmp_rope = _bf16_kv_views(cmp_kv)
+            cmp_scale = cmp_nope  # dummy; unused under BF16_CACHE=True
+        else:
+            cmp_nope, cmp_rope, cmp_scale = _packed_kv_views(cmp_kv)
         cmp_bt = cmp_block_table
         if cmp_ratio == 4:
             assert cmp_sparse_indices is not None
@@ -772,6 +1046,7 @@ def kv_quant_sparse_attn_triton_prefill(
         BLOCK_N=block_n,
         HIF8_SCALE=float(os.environ.get("VLLM_ASCEND_DSA_TRITON_HIF8_SCALE", "8.0")),
         ENABLE_HIF8=os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0",
+        BF16_CACHE=bf16_cache,
         IS_PREFILL=True,
     )
     return out
