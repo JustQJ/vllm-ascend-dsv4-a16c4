@@ -95,19 +95,40 @@ def _dsa_triton_decode(
     cmp_block_size: int = 128,
     ori_window_size: int = 128,
     max_model_len: int = 0,
+    kv_hif8: bool = False,
     **kwargs,
 ):
     """Route DSA decode attention through the from-scratch Triton kernel
-    (vllm_ascend.attention.kv_quant_sparse_attn_triton), a port of
+    (vllm_ascend.attention.kv_quant_sparse_attn_triton_optimize), a port of
     kv_quant_sparse_attn_sharedkv_reference with in-kernel fp8 dequant.
 
     Enabled via additional_config.enable_dsa_triton_decode=true (mirrors
     enable_qkv_pseudo_quant). Drop-in for the kv_quant_sparse_attn_sharedkv_pytorch
-    reference call site in _forward_decode.
+    reference call site in _forward_decode. BF16 cache retains the original
+    kv_quant_sparse_attn_triton backend.
     """
-    from vllm_ascend.attention.kv_quant_sparse_attn_triton import (
-        kv_quant_sparse_attn_triton_decode,
-    )
+    # Keep the existing BF16 simulation on its original backend. The optimized
+    # backend accepts packed MXFP8 only.
+    if ori_kv is not None and ori_kv.dtype == torch.bfloat16:
+        from vllm_ascend.attention.kv_quant_sparse_attn_triton import (
+            kv_quant_sparse_attn_triton_decode,
+        )
+
+        quant_kwargs = {}
+        backend = "legacy BF16"
+    else:
+        from vllm_ascend.attention.kv_quant_sparse_attn_triton_optimize import (
+            kv_quant_sparse_attn_triton_decode,
+        )
+
+        quant_kwargs = dict(
+            enable_hif8=envs.VLLM_ASCEND_DSA_TRITON_P_HIF8,
+            hif8_scale=envs.VLLM_ASCEND_DSA_TRITON_HIF8_SCALE,
+            swa_kv_hif8_scale=envs.VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE,
+            cmp_kv_hif8_scale=envs.VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE,
+            split_kv=1,
+        )
+        backend = "optimized MXFP8 single-pass"
 
     num_seqs = seqused_kv.shape[0]
     tokens_per_seq = q.shape[0] // num_seqs
@@ -121,6 +142,16 @@ def _dsa_triton_decode(
         if cmp_sparse_indices.dim() > 2:
             cmp_sparse_indices = cmp_sparse_indices.reshape(cmp_sparse_indices.shape[0], -1)
     max_cmp_tokens = max(max_model_len // 128, 1) if compress_ratio == 128 else 0
+    logger.info_once(
+        "[DSA-TRITON][decode] backend=%s; cmp_ratio=%s KV_HIF8=%s P_HIF8=%s P_SCALE=%s SWA_SCALE=%s CMP_SCALE=%s",
+        backend,
+        compress_ratio,
+        kv_hif8,
+        envs.VLLM_ASCEND_DSA_TRITON_P_HIF8,
+        envs.VLLM_ASCEND_DSA_TRITON_HIF8_SCALE,
+        envs.VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE,
+        envs.VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE,
+    )
     return kv_quant_sparse_attn_triton_decode(
         q=q,
         ori_kv=ori_kv,
@@ -128,7 +159,7 @@ def _dsa_triton_decode(
         seqused_kv=seqused_kv,
         sinks=sinks,
         softmax_scale=softmax_scale,
-        cmp_ratio=compress_ratio,
+        cmp_ratio=max(1, compress_ratio),
         cmp_kv=cmp_kv,
         cmp_block_table=cmp_block_table,
         cmp_sparse_indices=cmp_sparse_indices,
@@ -137,6 +168,8 @@ def _dsa_triton_decode(
         ori_window_size=ori_window_size,
         tokens_per_seq=tokens_per_seq,
         max_cmp_tokens=max_cmp_tokens,
+        kv_hif8=kv_hif8,
+        **quant_kwargs,
     )
 
 
@@ -156,26 +189,54 @@ def _dsa_triton_prefill(
     cmp_block_size: int = 128,
     ori_window_size: int = 128,
     max_model_len: int = 0,
+    kv_hif8: bool = False,
     **kwargs,
 ):
     """Route DSA PREFILL attention through the from-scratch Triton kernel
-    (vllm_ascend.attention.kv_quant_sparse_attn_triton), prefill variant.
+    (vllm_ascend.attention.kv_quant_sparse_attn_triton_optimize), prefill variant.
 
     Enabled via additional_config.enable_dsa_triton_prefill=true. Drop-in for
     the kv_quant_sparse_attn_sharedkv_pytorch reference call site in
     _forward_prefill. Handles variable-length prefill (cu_seqlens_q) and all
-    compress_ratios, with two-pass global HiF8 on exp scores.
+    compress_ratios, with single-pass online HiF8 on exp scores for MXFP8.
+    BF16 cache retains the original kv_quant_sparse_attn_triton backend.
     """
-    from vllm_ascend.attention.kv_quant_sparse_attn_triton import (
-        kv_quant_sparse_attn_triton_prefill,
-    )
-
-    if cmp_sparse_indices is not None:
-        logger.info_once(
-            "[DSA-TRITON-PREFILL] cmp_sparse_indices orig shape=%s dtype=%s",
-            tuple(cmp_sparse_indices.shape), cmp_sparse_indices.dtype,
+    # Keep the existing BF16 simulation on its original backend. The optimized
+    # backend accepts packed MXFP8 only.
+    if ori_kv is not None and ori_kv.dtype == torch.bfloat16:
+        from vllm_ascend.attention.kv_quant_sparse_attn_triton import (
+            kv_quant_sparse_attn_triton_prefill,
         )
+
+        quant_kwargs = {}
+        backend = "legacy BF16"
+    else:
+        from vllm_ascend.attention.kv_quant_sparse_attn_triton_optimize import (
+            kv_quant_sparse_attn_triton_prefill,
+        )
+
+        quant_kwargs = dict(
+            enable_hif8=envs.VLLM_ASCEND_DSA_TRITON_P_HIF8,
+            hif8_scale=envs.VLLM_ASCEND_DSA_TRITON_HIF8_SCALE,
+            swa_kv_hif8_scale=envs.VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE,
+            cmp_kv_hif8_scale=envs.VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE,
+            split_kv=1,
+        )
+        backend = "optimized MXFP8 single-pass"
+
+    if cmp_sparse_indices is not None and cmp_sparse_indices.dim() > 2:
+        cmp_sparse_indices = cmp_sparse_indices.reshape(cmp_sparse_indices.shape[0], -1)
     max_cmp_tokens = max(max_model_len // 128, 1) if compress_ratio == 128 else 0
+    logger.info_once(
+        "[DSA-TRITON][prefill] backend=%s; cmp_ratio=%s KV_HIF8=%s P_HIF8=%s P_SCALE=%s SWA_SCALE=%s CMP_SCALE=%s",
+        backend,
+        compress_ratio,
+        kv_hif8,
+        envs.VLLM_ASCEND_DSA_TRITON_P_HIF8,
+        envs.VLLM_ASCEND_DSA_TRITON_HIF8_SCALE,
+        envs.VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE,
+        envs.VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE,
+    )
     return kv_quant_sparse_attn_triton_prefill(
         q=q,
         ori_kv=ori_kv,
@@ -184,7 +245,7 @@ def _dsa_triton_prefill(
         seqused_kv=seqused_kv,
         sinks=sinks,
         softmax_scale=softmax_scale,
-        cmp_ratio=compress_ratio,
+        cmp_ratio=max(1, compress_ratio),
         cmp_kv=cmp_kv,
         cmp_block_table=cmp_block_table,
         cmp_sparse_indices=cmp_sparse_indices,
@@ -192,6 +253,8 @@ def _dsa_triton_prefill(
         cmp_block_size=cmp_block_size,
         ori_window_size=ori_window_size,
         max_cmp_tokens=max_cmp_tokens,
+        kv_hif8=kv_hif8,
+        **quant_kwargs,
     )
 
 
@@ -1556,22 +1619,13 @@ class AscendDSAImpl(DSAAttentionImpl):
         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
         # Experimental pseudo-quantization of q/kv before DSA attention.
         # Enabled via additional_config.enable_qkv_pseudo_quant=true.
-        # kv switch controls cmp_kv fp4 only; q hif8 is controlled separately.
-        self.enable_qkv_pseudo_quant = bool(
-            getattr(ascend_config, "enable_qkv_pseudo_quant", False)
-        )
-        self.enable_qkv_pseudo_quant_c128 = bool(
-            getattr(ascend_config, "enable_qkv_pseudo_quant_c128", False)
-        )
-        self.enable_q_pseudo_quant = bool(
-            getattr(ascend_config, "enable_q_pseudo_quant", False)
-        )
-        self.enable_q_pseudo_quant_c128 = bool(
-            getattr(ascend_config, "enable_q_pseudo_quant_c128", False)
-        )
-        self.kv_pseudo_quant_block_size = int(
-            getattr(ascend_config, "kv_pseudo_quant_block_size", 32)
-        )
+        # KV flags control compressed FP4 writes and packed Triton KV HiF8
+        # reads for their layer types. Q HiF8 is controlled separately.
+        self.enable_qkv_pseudo_quant = bool(getattr(ascend_config, "enable_qkv_pseudo_quant", False))
+        self.enable_qkv_pseudo_quant_c128 = bool(getattr(ascend_config, "enable_qkv_pseudo_quant_c128", False))
+        self.enable_q_pseudo_quant = bool(getattr(ascend_config, "enable_q_pseudo_quant", False))
+        self.enable_q_pseudo_quant_c128 = bool(getattr(ascend_config, "enable_q_pseudo_quant_c128", False))
+        self.kv_pseudo_quant_block_size = int(getattr(ascend_config, "kv_pseudo_quant_block_size", 32))
         # Simulated storage dtype of the per-block KV scales (bfloat16 /
         # float8_e4m3fn). Resolved here so an invalid additional_config value
         # fails at worker startup instead of at the first attention forward.
@@ -1579,24 +1633,14 @@ class AscendDSAImpl(DSAAttentionImpl):
             str(getattr(ascend_config, "kv_pseudo_quant_scale_dtype", "bfloat16"))
         )
         # FP4 scale convention (c6/c7). Resolved for the same fail-fast reason.
-        self.kv_pseudo_quant_fp4_format = str(
-            getattr(ascend_config, "kv_pseudo_quant_fp4_format", "c7")
-        )
+        self.kv_pseudo_quant_fp4_format = str(getattr(ascend_config, "kv_pseudo_quant_fp4_format", "c7"))
         self.kv_pseudo_quant_fp4_max = parse_fp4_max(self.kv_pseudo_quant_fp4_format)
         # Route DSA decode attention through the Triton kernel
         # (kv_quant_sparse_attn_triton) instead of the ascend-c op.
-        self.enable_dsa_triton_decode = bool(
-            getattr(ascend_config, "enable_dsa_triton_decode", False)
-        )
-        self.enable_dsa_triton_prefill = bool(
-            getattr(ascend_config, "enable_dsa_triton_prefill", False)
-        )
-        self.enable_dsa_triton_decode_c128 = bool(
-            getattr(ascend_config, "enable_dsa_triton_decode_c128", False)
-        )
-        self.enable_dsa_triton_prefill_c128 = bool(
-            getattr(ascend_config, "enable_dsa_triton_prefill_c128", False)
-        )
+        self.enable_dsa_triton_decode = bool(getattr(ascend_config, "enable_dsa_triton_decode", False))
+        self.enable_dsa_triton_prefill = bool(getattr(ascend_config, "enable_dsa_triton_prefill", False))
+        self.enable_dsa_triton_decode_c128 = bool(getattr(ascend_config, "enable_dsa_triton_decode_c128", False))
+        self.enable_dsa_triton_prefill_c128 = bool(getattr(ascend_config, "enable_dsa_triton_prefill_c128", False))
         # Pseudo-quantize q (hif8) on pure-SWA (compress_ratio<=1) layers.
         # Orthogonal to the bf16-sim master switch: the q round-trip returns
         # bf16 before attention, so this also applies under MXFP8 cache mode.
@@ -2183,9 +2227,9 @@ class AscendDSAImpl(DSAAttentionImpl):
         DeviceOperator.add_dsa_sparse_attn_extra_kwargs(extra_attn_kwargs, cu_seqlens_ori_kv=actual_seq_lengths_query)
 
         if self.compress_ratio <= 1:
-            # bf16-sim: pure-SWA layers must also use the Triton kernel (the
-            # ascend-c op requires the 640B packed layout). cmp_ratio=1 mode.
-            if self.kv_cache_bf16_sim:
+            # The common prefill route also controls pure-SWA layers.
+            if self.enable_dsa_triton_prefill:
+                logger.info_once(f"enable_dsa_triton_prefill, compress_ratio = {self.compress_ratio}")
                 return _dsa_triton_prefill(
                     q=q,
                     ori_kv=swa_kv_cache,
@@ -2198,6 +2242,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                     ori_block_size=swa_prefill_metadata.block_size,
                     ori_window_size=self.window_size,
                     max_model_len=self.vllm_config.model_config.max_model_len,
+                    kv_hif8=self.enable_qkv_pseudo_quant,
                 )
             return attn_op(
                 q,
@@ -2301,9 +2346,7 @@ class AscendDSAImpl(DSAAttentionImpl):
             if compressed_kv.shape[0] > 0:
                 # Experimental: pseudo-quantize compressed KV before writing it
                 # to the cache so later reads observe the quantized values.
-                if (
-                    self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
-                ) or (
+                if (self.compress_ratio == 4 and self.enable_qkv_pseudo_quant) or (
                     self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
                 ):
                     logger.info_once(
@@ -2362,7 +2405,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                 DeviceOperator.add_dsa_sparse_attn_extra_kwargs(
                     extra_attn_kwargs, cu_seqlens_cmp_kv=common_prefill_metadata.cu_c4_cmp_seqlen_list
                 )
-                
+
                 if self.enable_dsa_triton_prefill:
                     logger.info_once("enable_dsa_triton_prefill, compress_ratio = 4")
                     return _dsa_triton_prefill(
@@ -2381,6 +2424,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                         cmp_block_size=compressor_prefill_metadata.block_size,
                         ori_window_size=self.window_size,
                         max_model_len=self.vllm_config.model_config.max_model_len,
+                        kv_hif8=self.enable_qkv_pseudo_quant,
                     )
                 else:
                     # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
@@ -2426,6 +2470,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                         cmp_block_size=compressor_prefill_metadata.block_size,
                         ori_window_size=self.window_size,
                         max_model_len=self.vllm_config.model_config.max_model_len,
+                        kv_hif8=self.enable_qkv_pseudo_quant_c128,
                     )
                 else:
                     # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
@@ -2675,9 +2720,7 @@ class AscendDSAImpl(DSAAttentionImpl):
             if compressed_kv.shape[0] > 0:
                 # Experimental: pseudo-quantize compressed KV before writing it
                 # to the cache so later reads observe the quantized values.
-                if (
-                    self.compress_ratio == 4 and self.enable_qkv_pseudo_quant
-                ) or (
+                if (self.compress_ratio == 4 and self.enable_qkv_pseudo_quant) or (
                     self.compress_ratio == 128 and self.enable_qkv_pseudo_quant_c128
                 ):
                     logger.info_once(
@@ -2741,30 +2784,21 @@ class AscendDSAImpl(DSAAttentionImpl):
         # token->request mapping (q_tok_idx // tokens_per_seq).
         num_decode_tokens = q.shape[0]
         num_decodes = actual_seq_lengths_key.numel()
-        use_triton_decode = (
-            _use_triton_decode()
-            and num_decodes > 0
-            and num_decode_tokens % num_decodes == 0
-        )
+        use_triton_decode = _use_triton_decode() and num_decodes > 0 and num_decode_tokens % num_decodes == 0
 
         # DEBUG: log once per (compress_ratio, path) so we can confirm triton is
         # actually hit for each layer type, without flooding every decode step.
         global _DSA_TRITON_DECODE_LOGGED
         _dsa_triton = (
-            use_triton_decode
-            or self.enable_dsa_triton_decode
-            or self.enable_dsa_triton_decode_c128
-            or (self.compress_ratio <= 1 and self.kv_cache_bf16_sim)
+            (self.compress_ratio <= 1 and self.enable_dsa_triton_decode)
+            or (self.compress_ratio == 4 and (use_triton_decode or self.enable_dsa_triton_decode))
+            or (self.compress_ratio == 128 and (use_triton_decode or self.enable_dsa_triton_decode_c128))
         )
         _log_key = (self.compress_ratio, "triton" if _dsa_triton else "ascend-c")
         if _log_key not in _DSA_TRITON_DECODE_LOGGED:
             if _dsa_triton:
                 _reason = "triton"
-            elif not (
-                _use_triton_decode()
-                or self.enable_dsa_triton_decode
-                or self.enable_dsa_triton_decode_c128
-            ):
+            elif self.compress_ratio <= 1 or not _use_triton_decode():
                 _reason = "ascend-c (triton disabled)"
             else:
                 _reason = (
@@ -2773,13 +2807,15 @@ class AscendDSAImpl(DSAAttentionImpl):
                 )
             logger.info(
                 "[DSA-TRITON] layer=%s compress_ratio=%s -> %s decode path",
-                layer_name, self.compress_ratio, _reason,
+                layer_name,
+                self.compress_ratio,
+                _reason,
             )
             _DSA_TRITON_DECODE_LOGGED.add(_log_key)
 
-        if self.compress_ratio <= 1 and self.kv_cache_bf16_sim:
-            # bf16-sim: pure-SWA layers route to the Triton kernel
-            # (cmp_ratio=1); the ascend-c op requires the 640B packed layout.
+        if self.compress_ratio <= 1 and self.enable_dsa_triton_decode:
+            # The common decode route also controls pure-SWA layers.
+            logger.info_once(f"enable_dsa_triton_decode, compress_ratio = {self.compress_ratio}")
             attn_output = _dsa_triton_decode(
                 q,
                 ori_kv=swa_kv_cache,
@@ -2791,6 +2827,7 @@ class AscendDSAImpl(DSAAttentionImpl):
                 ori_block_size=swa_decode_metadata.block_size,
                 ori_window_size=self.window_size,
                 max_model_len=self.vllm_config.model_config.max_model_len,
+                kv_hif8=self.enable_qkv_pseudo_quant,
             )
         elif self.compress_ratio <= 1:
             attn_output = attn_op(
@@ -2847,10 +2884,11 @@ class AscendDSAImpl(DSAAttentionImpl):
                         cmp_block_size=compressor_decode_metadata.block_size,
                         ori_window_size=self.window_size,
                         max_model_len=self.vllm_config.model_config.max_model_len,
+                        kv_hif8=self.enable_qkv_pseudo_quant,
                     )
                 else:
                     attn_output = attn_op(
-                    # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
+                        # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
                         q,
                         ori_kv=swa_kv_cache,
                         cmp_kv=compress_kv_cache,
@@ -2907,10 +2945,11 @@ class AscendDSAImpl(DSAAttentionImpl):
                         cmp_block_size=compressor_decode_metadata.block_size,
                         ori_window_size=self.window_size,
                         max_model_len=self.vllm_config.model_config.max_model_len,
+                        kv_hif8=self.enable_qkv_pseudo_quant_c128,
                     )
                 else:
                     attn_output = attn_op(
-                    # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
+                        # attn_output = kv_quant_sparse_attn_sharedkv_pytorch(
                         q,
                         ori_kv=swa_kv_cache,
                         cmp_kv=compress_kv_cache,

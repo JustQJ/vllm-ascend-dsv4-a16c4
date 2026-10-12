@@ -18,9 +18,18 @@
 # limitations under the License.
 #
 
+import math
 import os
 from collections.abc import Callable
 from typing import Any
+
+
+def _positive_float_env(name: str, default: float) -> float:
+    value = float(os.getenv(name, str(default)))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite float, got {value}")
+    return value
+
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -28,6 +37,22 @@ from typing import Any
 # begin-env-vars-definition
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Existing Triton DSA P HiF8 switch, centralized for the optimized adapter.
+    # Default enabled; 0 disables, 1 enables; not sensitive.
+    "VLLM_ASCEND_DSA_TRITON_P_HIF8": lambda: os.getenv("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0",
+    # Existing P HiF8 scale: preserve the legacy default 8.0. Simulation launch
+    # scripts explicitly select 1.0. Positive finite floats; not sensitive.
+    "VLLM_ASCEND_DSA_TRITON_HIF8_SCALE": lambda: _positive_float_env("VLLM_ASCEND_DSA_TRITON_HIF8_SCALE", 8.0),
+    # Triton DSA packed SWA KV read-time HiF8 scale. Default 8.0; valid values
+    # are positive finite floats. Independent of Q/P scales; not sensitive.
+    "VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE": lambda: _positive_float_env(
+        "VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE", 8.0
+    ),
+    # Triton DSA compressed KV read-time HiF8 scale (C4/C128, packed or BF16).
+    # Default 1.0; positive finite floats; independent of Q/P; not sensitive.
+    "VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE": lambda: _positive_float_env(
+        "VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE", 1.0
+    ),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

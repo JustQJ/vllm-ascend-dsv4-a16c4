@@ -28,12 +28,13 @@ Design goals (driven by the "must be graph-capturable" requirement):
   ``j < (q_kv_pos+1)//cmp_ratio``, query<->KV alignment
   ``q_kv_pos = q_pos + (kv_len - tokens_per_seq)``, shared KV (K==V),
   learnable sink seeded Flash max (``m0=sink, s0=1``), and the A8C4 HiF8
-  pseudo-quantization of ``exp_scores`` (fixed scale 8.0) are all reproduced.
+  pseudo-quantization of ``exp_scores`` (configurable fixed scale) are all reproduced.
 
 With HiF8 enabled, a first pass computes the joint global row maximum;
 a second pass quantizes exp scores on that fixed scale. HiF8 rounding does
-not commute with online-softmax rescaling. BF16 simulation additionally
-quantizes the SWA exp scores and loads already-quantized KV without decoding.
+not commute with online-softmax rescaling. P quantization covers both SWA
+and compressed tokens. KV HiF8 rounding has an independent flag; BF16
+simulation loads already-quantized KV without packed decoding.
 
 Inputs mirror the reference / NPU op so callers can switch between
 ``attn_op``, the pytorch reference, and this triton kernel with minimal glue.
@@ -69,7 +70,7 @@ SCALE_OFFSET = ROPE_BYTES + NOPE_BYTES  # 576
 
 
 @triton.jit
-def _hif8_quant(x, scale):
+def _hif8_quant(x, scale, SATURATE: tl.constexpr = False):
     """HiFloat8 round-trip with a *fixed* per-tensor scale (elementwise).
 
     Triton port of ``pseudo_quantize_hif8_per_tensor_fixed_scale`` /
@@ -81,7 +82,11 @@ def _hif8_quant(x, scale):
     x_unsigned = tl.abs(x_scaled)
     sign = tl.where(x_scaled > 0.0, 1.0, tl.where(x_scaled < 0.0, -1.0, 0.0))
     eps = 2.0**-45
-    e = tl.floor(tl.log2(x_unsigned + eps))
+    if SATURATE:
+        safe_x = tl.where(x_unsigned == 0.0, 1.0, x_unsigned)
+        e = tl.minimum(tl.maximum(tl.floor(tl.log2(safe_x)), -22.0), 15.0)
+    else:
+        e = tl.floor(tl.log2(x_unsigned + eps))
     abse = tl.abs(e)
     # |e|<=3 -> 3 mantissa bits, |e|<=7 -> 2, |e|<=15 -> 1, else 0.
     mant_bits = tl.where(
@@ -89,7 +94,14 @@ def _hif8_quant(x, scale):
         3.0,
         tl.where(abse <= 7.0, 2.0, tl.where(abse <= 15.0, 1.0, 0.0)),
     )
-    res = tl.floor(x_unsigned * tl.exp2(-e + mant_bits) + 0.5) * tl.exp2(e - mant_bits) * sign
+    if SATURATE:
+        # Exact powers of two: device exp2 has approximation error at 2**-22.
+        step = ((e - mant_bits + 127.0).to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        res = tl.floor(x_unsigned / step + 0.5) * step * sign
+    else:
+        res = tl.floor(x_unsigned * tl.exp2(-e + mant_bits) + 0.5) * tl.exp2(e - mant_bits) * sign
+    if SATURATE:
+        res = tl.minimum(tl.abs(res), 32768.0) * sign
     return res * scale  # dequant: undo the fixed per-tensor scale
 
 
@@ -129,8 +141,10 @@ def _tile_score(
     SCALE_DIM: tl.constexpr,
     TILE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    IS_CMP_HIF8: tl.constexpr,
+    IS_COMPRESSED: tl.constexpr,
     BF16_CACHE: tl.constexpr,
+    KV_HIF8: tl.constexpr,
+    KV_HIF8_SCALE: tl.constexpr,
 ):
     """Load one contiguous KV tile, dequant, and compute Q@K^T*scale.
 
@@ -172,11 +186,18 @@ def _tile_score(
             (BLOCK_N, NOPE_DIM),
         )
         nope_dequant = nope * scale_per_dim
-    if IS_CMP_HIF8:
+    if not BF16_CACHE:
+        # The packed writer is decoded to BF16 even when KV HiF8 is disabled.
+        nope_dequant = nope_dequant.to(tl.bfloat16).to(tl.float32)
+        rope = rope.to(tl.bfloat16).to(tl.float32)
+        if KV_HIF8:
+            nope_dequant = _hif8_quant(nope_dequant, KV_HIF8_SCALE, True)
+            rope = _hif8_quant(rope, KV_HIF8_SCALE, True)
+    elif IS_COMPRESSED:
         # Convert dequantized compressed K/V to the HiF8 compute format.
         # BF16 simulation always models this conversion, independently of P.
-        nope_dequant = _hif8_quant(nope_dequant, 1.0)
-        rope = _hif8_quant(rope, 1.0)
+        nope_dequant = _hif8_quant(nope_dequant, KV_HIF8_SCALE)
+        rope = _hif8_quant(rope, KV_HIF8_SCALE)
     nope_score = tl.sum(q_nope[None, :] * nope_dequant, axis=1)
     rope_score = tl.sum(q_rope[None, :] * rope, axis=1)
     score = (nope_score + rope_score) * softmax_scale_val
@@ -208,8 +229,9 @@ def _cmp4_token_score(
     TILE_SIZE: tl.constexpr,
     TOPK: tl.constexpr,
     CMP_BLOCK_SIZE: tl.constexpr,
-    ENABLE_HIF8: tl.constexpr,
     BF16_CACHE: tl.constexpr,
+    KV_HIF8: tl.constexpr,
+    KV_HIF8_SCALE: tl.constexpr,
 ):
     """Load one cmp_ratio=4 top-k token (scalar), dequant, compute its score.
 
@@ -242,11 +264,17 @@ def _cmp4_token_score(
             (NOPE_DIM,),
         )
         nope_dequant = nope * scale_per_dim
-    if BF16_CACHE or ENABLE_HIF8:
+    if not BF16_CACHE:
+        nope_dequant = nope_dequant.to(tl.bfloat16).to(tl.float32)
+        rope = rope.to(tl.bfloat16).to(tl.float32)
+        if KV_HIF8:
+            nope_dequant = _hif8_quant(nope_dequant, KV_HIF8_SCALE, True)
+            rope = _hif8_quant(rope, KV_HIF8_SCALE, True)
+    else:
         # Convert dequantized compressed K/V to the HiF8 compute format.
         # BF16 simulation always models this conversion, independently of P.
-        nope_dequant = _hif8_quant(nope_dequant, 1.0)
-        rope = _hif8_quant(rope, 1.0)
+        nope_dequant = _hif8_quant(nope_dequant, KV_HIF8_SCALE)
+        rope = _hif8_quant(rope, KV_HIF8_SCALE)
     nope_score = tl.sum(q_nope * nope_dequant, axis=0)
     rope_score = tl.sum(q_rope * rope, axis=0)
     score = (nope_score + rope_score) * softmax_scale_val
@@ -301,6 +329,9 @@ def _dsa_decode_kernel(
     HIF8_SCALE: tl.constexpr,
     ENABLE_HIF8: tl.constexpr,
     BF16_CACHE: tl.constexpr,
+    KV_HIF8: tl.constexpr,
+    SWA_KV_HIF8_SCALE: tl.constexpr,
+    CMP_KV_HIF8_SCALE: tl.constexpr,
     IS_PREFILL: tl.constexpr,
 ):
     q_tok = tl.program_id(0)
@@ -373,8 +404,10 @@ def _dsa_decode_kernel(
                 SCALE_DIM,
                 TILE_SIZE,
                 BLOCK_SIZE,
-                IS_CMP_HIF8=False,
+                IS_COMPRESSED=False,
                 BF16_CACHE=BF16_CACHE,
+                KV_HIF8=KV_HIF8,
+                KV_HIF8_SCALE=SWA_KV_HIF8_SCALE,
             )
             m_final = tl.maximum(m_final, tl.max(score, axis=0))
         if CMP_RATIO == 4:
@@ -402,8 +435,9 @@ def _dsa_decode_kernel(
                     TILE_SIZE,
                     TOPK,
                     CMP_BLOCK_SIZE,
-                    ENABLE_HIF8=ENABLE_HIF8,
                     BF16_CACHE=BF16_CACHE,
+                    KV_HIF8=KV_HIF8,
+                    KV_HIF8_SCALE=CMP_KV_HIF8_SCALE,
                 )
                 m_final = tl.maximum(m_final, score)
         elif CMP_RATIO == 128:
@@ -433,12 +467,14 @@ def _dsa_decode_kernel(
                     SCALE_DIM,
                     TILE_SIZE,
                     CMP_BLOCK_SIZE,
-                    IS_CMP_HIF8=BF16_CACHE or ENABLE_HIF8,
+                    IS_COMPRESSED=True,
                     BF16_CACHE=BF16_CACHE,
+                    KV_HIF8=KV_HIF8,
+                    KV_HIF8_SCALE=CMP_KV_HIF8_SCALE,
                 )
                 m_final = tl.maximum(m_final, tl.max(score, axis=0))
         # ---- Pass 2: weighted sum with fixed global rowmax. ----
-        # BF16 simulation also rounds SWA exp; packed mode preserves its old path.
+        # Both cache layouts round SWA and compressed exp scores.
         # l_i is seeded with the sink term exp(sink - m_final) (NOT hif8'd). No
         # alpha rescale is needed: every tile shares the fixed m_final, so
         # exp(score - m_final) is already on the global scale.
@@ -469,16 +505,13 @@ def _dsa_decode_kernel(
                 SCALE_DIM,
                 TILE_SIZE,
                 BLOCK_SIZE,
-                IS_CMP_HIF8=False,
+                IS_COMPRESSED=False,
                 BF16_CACHE=BF16_CACHE,
+                KV_HIF8=KV_HIF8,
+                KV_HIF8_SCALE=SWA_KV_HIF8_SCALE,
             )
-            # SWA band: packed mode keeps full precision (no hif8); bf16-sim
-            # mode extends the HiF8 exp-score quantization to the SWA branch.
-            # p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
-            if BF16_CACHE:
-                p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
-            else:
-                p = tl.exp(score - m_final)
+            # P quantization covers both branches independently of KV rounding.
+            p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE, not BF16_CACHE)
             p = tl.where(valid, p, 0.0)
             l_i = l_i + tl.sum(p, axis=0)
             acc_nope = acc_nope + tl.sum(p[:, None] * nope_dequant, axis=0)
@@ -508,10 +541,11 @@ def _dsa_decode_kernel(
                     TILE_SIZE,
                     TOPK,
                     CMP_BLOCK_SIZE,
-                    ENABLE_HIF8=ENABLE_HIF8,
                     BF16_CACHE=BF16_CACHE,
+                    KV_HIF8=KV_HIF8,
+                    KV_HIF8_SCALE=CMP_KV_HIF8_SCALE,
                 )
-                p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
+                p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE, not BF16_CACHE)
                 p = tl.where(valid, p, 0.0)
                 l_i = l_i + p
                 acc_nope = acc_nope + p * nope_dequant
@@ -543,10 +577,12 @@ def _dsa_decode_kernel(
                     SCALE_DIM,
                     TILE_SIZE,
                     CMP_BLOCK_SIZE,
-                    IS_CMP_HIF8=BF16_CACHE or ENABLE_HIF8,
+                    IS_COMPRESSED=True,
                     BF16_CACHE=BF16_CACHE,
+                    KV_HIF8=KV_HIF8,
+                    KV_HIF8_SCALE=CMP_KV_HIF8_SCALE,
                 )
-                p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE)
+                p = _hif8_quant(tl.exp(score - m_final), HIF8_SCALE, not BF16_CACHE)
                 p = tl.where(valid, p, 0.0)
                 l_i = l_i + tl.sum(p, axis=0)
                 acc_nope = acc_nope + tl.sum(p[:, None] * nope_dequant, axis=0)
@@ -582,8 +618,10 @@ def _dsa_decode_kernel(
                 SCALE_DIM,
                 TILE_SIZE,
                 BLOCK_SIZE,
-                IS_CMP_HIF8=False,
+                IS_COMPRESSED=False,
                 BF16_CACHE=BF16_CACHE,
+                KV_HIF8=KV_HIF8,
+                KV_HIF8_SCALE=SWA_KV_HIF8_SCALE,
             )
             m_block = tl.max(score, axis=0)
             m_new = tl.maximum(m_i, m_block)
@@ -619,8 +657,9 @@ def _dsa_decode_kernel(
                     TILE_SIZE,
                     TOPK,
                     CMP_BLOCK_SIZE,
-                    ENABLE_HIF8=ENABLE_HIF8,
                     BF16_CACHE=BF16_CACHE,
+                    KV_HIF8=KV_HIF8,
+                    KV_HIF8_SCALE=CMP_KV_HIF8_SCALE,
                 )
                 m_new = tl.maximum(m_i, score)
                 alpha = tl.exp(m_i - m_new)
@@ -657,8 +696,10 @@ def _dsa_decode_kernel(
                     SCALE_DIM,
                     TILE_SIZE,
                     CMP_BLOCK_SIZE,
-                    IS_CMP_HIF8=BF16_CACHE or ENABLE_HIF8,
+                    IS_COMPRESSED=True,
                     BF16_CACHE=BF16_CACHE,
+                    KV_HIF8=KV_HIF8,
+                    KV_HIF8_SCALE=CMP_KV_HIF8_SCALE,
                 )
                 m_block = tl.max(score, axis=0)
                 m_new = tl.maximum(m_i, m_block)
@@ -746,6 +787,7 @@ def kv_quant_sparse_attn_triton_decode(
     tokens_per_seq: int = 1,
     max_cmp_tokens: int = 0,
     block_n: int = 16,
+    kv_hif8: bool = False,
 ) -> torch.Tensor:
     """Graph-capturable Triton decode attention (mirrors the reference op).
 
@@ -771,21 +813,29 @@ def kv_quant_sparse_attn_triton_decode(
         tokens_per_seq: query tokens per request (1 = plain decode, >1 = MTP).
         max_cmp_tokens: static upper bound on ``kv_len // cmp_ratio`` for
             ratio=128 (drives the compile-time scan range). Ignored otherwise.
+        kv_hif8: Round decoded packed KV to HiF8 using the SWA/CMP KV scale envs.
+            Independent of Q, P and routing. Default scales are SWA=8, compressed=1.
         block_n: KV tile size loaded per inner iteration.
 
     Returns:
         ``[num_q_tokens, H, 512]`` bf16 attention output.
     """
     _enable_hif8 = os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0"
+    swa_kv_hif8_scale = envs.VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE
+    cmp_kv_hif8_scale = envs.VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE
     bf16_cache = _use_kv_cache_bf16_sim()
+    kv_hif8 = bool(kv_hif8 and not bf16_cache)
     logger.info_once(
         "[triton-dsa-decode] dispatch: cmp_ratio=%s ENABLE_HIF8=%s HIF8_SCALE=%s"
-        " | cmp_kv value hif8(scale=1)=%s | bf16_cache=%s",
+        " | cmp_kv_hif8=%s | bf16_cache=%s | kv_hif8=%s | SWA_KV_SCALE=%s CMP_KV_SCALE=%s",
         cmp_ratio,
         _enable_hif8,
         float(os.environ.get("VLLM_ASCEND_DSA_TRITON_HIF8_SCALE", "8.0")),
-        (cmp_ratio in (4, 128)) and (bf16_cache or _enable_hif8),
+        (cmp_ratio in (4, 128)) and (bf16_cache or kv_hif8),
         bf16_cache,
+        kv_hif8,
+        swa_kv_hif8_scale,
+        cmp_kv_hif8_scale,
     )
     num_q_tokens, num_heads, head_dim = q.shape
     assert head_dim == HEAD_DIM, f"head_dim must be {HEAD_DIM}, got {head_dim}"
@@ -888,6 +938,9 @@ def kv_quant_sparse_attn_triton_decode(
         # HiF8-application errors when bisecting against the ascend-c op.
         ENABLE_HIF8=os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0",
         BF16_CACHE=bf16_cache,
+        KV_HIF8=kv_hif8,
+        SWA_KV_HIF8_SCALE=swa_kv_hif8_scale,
+        CMP_KV_HIF8_SCALE=cmp_kv_hif8_scale,
         IS_PREFILL=False,
     )
     return out
@@ -910,6 +963,7 @@ def kv_quant_sparse_attn_triton_prefill(
     ori_window_size: int = 128,
     max_cmp_tokens: int = 0,
     block_n: int = 16,
+    kv_hif8: bool = False,
 ) -> torch.Tensor:
     """Graph-capturable Triton PREFILL attention (variable-length, TND layout).
 
@@ -930,21 +984,29 @@ def kv_quant_sparse_attn_triton_prefill(
         cmp_ratio: 1 (SWA only) / 4 (sparse) / 128 (dense compressed).
         cmp_kv, cmp_block_table, cmp_sparse_indices: compressed KV (for 4/128).
         max_cmp_tokens: static upper bound on ``kv_len // cmp_ratio`` (ratio=128).
+        kv_hif8: Round decoded packed KV to HiF8 using the SWA/CMP KV scale envs.
+            Independent of Q, P and routing. Default scales are SWA=8, compressed=1.
         block_n: KV tile size loaded per inner iteration.
 
     Returns:
         ``[num_q_tokens, H, 512]`` bf16 attention output.
     """
     _enable_hif8 = os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0"
+    swa_kv_hif8_scale = envs.VLLM_ASCEND_DSA_TRITON_SWA_KV_HIF8_SCALE
+    cmp_kv_hif8_scale = envs.VLLM_ASCEND_DSA_TRITON_CMP_KV_HIF8_SCALE
     bf16_cache = _use_kv_cache_bf16_sim()
+    kv_hif8 = bool(kv_hif8 and not bf16_cache)
     logger.info_once(
         "[triton-dsa-prefill] dispatch: cmp_ratio=%s ENABLE_HIF8=%s HIF8_SCALE=%s"
-        " | cmp_kv value hif8(scale=1)=%s | bf16_cache=%s",
+        " | cmp_kv_hif8=%s | bf16_cache=%s | kv_hif8=%s | SWA_KV_SCALE=%s CMP_KV_SCALE=%s",
         cmp_ratio,
         _enable_hif8,
         float(os.environ.get("VLLM_ASCEND_DSA_TRITON_HIF8_SCALE", "8.0")),
-        (cmp_ratio in (4, 128)) and (bf16_cache or _enable_hif8),
+        (cmp_ratio in (4, 128)) and (bf16_cache or kv_hif8),
         bf16_cache,
+        kv_hif8,
+        swa_kv_hif8_scale,
+        cmp_kv_hif8_scale,
     )
     num_q_tokens, num_heads, head_dim = q.shape
     assert head_dim == HEAD_DIM, f"head_dim must be {HEAD_DIM}, got {head_dim}"
@@ -1047,6 +1109,9 @@ def kv_quant_sparse_attn_triton_prefill(
         HIF8_SCALE=float(os.environ.get("VLLM_ASCEND_DSA_TRITON_HIF8_SCALE", "8.0")),
         ENABLE_HIF8=os.environ.get("VLLM_ASCEND_DSA_TRITON_P_HIF8", "1") != "0",
         BF16_CACHE=bf16_cache,
+        KV_HIF8=kv_hif8,
+        SWA_KV_HIF8_SCALE=swa_kv_hif8_scale,
+        CMP_KV_HIF8_SCALE=cmp_kv_hif8_scale,
         IS_PREFILL=True,
     )
     return out

@@ -383,6 +383,9 @@ def kv_quant_sparse_attn_sharedkv_pytorch(
     bf16_cache: bool = False,
     enable_hif8: bool = True,
     hif8_scale: float = 8.0,
+    kv_hif8: bool | None = None,
+    swa_kv_hif8_scale: float = 8.0,
+    cmp_kv_hif8_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """PyTorch reference for ``kv_quant_sparse_attn_sharedkv``.
 
@@ -423,6 +426,12 @@ def kv_quant_sparse_attn_sharedkv_pytorch(
     * ``layout_q``: ``"TND"`` (reference supports) or ``"BSND"``.
     * ``layout_kv``: op-fixed ``"PA_ND"``.
     * ``return_softmax_lse``: if True, also return a (placeholder) softmax_lse.
+    * ``kv_hif8``: for the Triton packed-cache oracle, True rounds decoded KV
+      to HiF8 and False keeps decoded BF16; both quantize P only according to
+      ``enable_hif8``. None retains the original Ascend-C reference behavior.
+      ``bf16_cache=True`` takes precedence and preserves BF16 simulation.
+    * ``swa_kv_hif8_scale`` / ``cmp_kv_hif8_scale``: independent KV scales
+      for this oracle; defaults match the Triton environment defaults (8/1).
 
     Returns:
         ``(attention_out, softmax_lse)`` matching the op's 2-tuple output.
@@ -431,7 +440,17 @@ def kv_quant_sparse_attn_sharedkv_pytorch(
         True (matching the op's InferShape: False -> shape ``[0]``); when True the
         reference returns a best-effort lse that is NOT numerically validated.
     """
-    if bf16_cache:
+    if any(not math.isfinite(scale) or scale <= 0 for scale in (swa_kv_hif8_scale, cmp_kv_hif8_scale)):
+        raise ValueError("KV HiF8 scales must be positive finite floats")
+    if kv_hif8 is not None and not bf16_cache:
+        # CPU oracle: decode the actual packed bytes, then round at the BF16
+        # boundary. The shared oracle below applies compressed KV HiF8 rounding.
+        ori_kv = dequant_packed_kv(ori_kv.view(torch.uint8)).to(torch.bfloat16)
+        if kv_hif8:
+            ori_kv = pseudo_quantize_hif8_per_tensor_fixed_scale(ori_kv, scale=swa_kv_hif8_scale)
+        if cmp_ratio > 1:
+            cmp_kv = dequant_packed_kv(cmp_kv.view(torch.uint8)).to(torch.bfloat16)
+    if bf16_cache or kv_hif8 is not None:
         if return_softmax_lse:
             raise NotImplementedError("BF16 simulation reference does not return LSE")
         return _bf16_cache_reference(
@@ -451,6 +470,8 @@ def kv_quant_sparse_attn_sharedkv_pytorch(
             ori_win_right,
             enable_hif8,
             hif8_scale,
+            quantize_cmp_kv=bf16_cache or bool(kv_hif8),
+            cmp_kv_hif8_scale=cmp_kv_hif8_scale,
         ), q.new_empty((0,))
     # ---- Attribute validation (mirrors host check, op-fixed values only). ----
     if kv_quant_mode != 1:
@@ -861,11 +882,13 @@ def _bf16_cache_reference(
     ori_win_right,
     enable_hif8,
     hif8_scale,
+    quantize_cmp_kv=True,
+    cmp_kv_hif8_scale=1.0,
 ):
     """Materialized FP32 oracle for BF16 cache simulation (CPU recommended).
 
     Input caches already contain the write-time quantize/dequantize results.
-    Compressed K/V undergo HiF8(1) compute conversion even when P is not quantized.
+    Compressed K/V HiF8 conversion is independent of P quantization.
     Joint rowmax includes SWA, compressed tokens and the unquantized sink.
     HiF8 applies to both real-token branches, before their shared denominator.
     """
@@ -910,7 +933,8 @@ def _bf16_cache_reference(
                 selected = torch.arange(limit, device=q.device)
             if cmp_ratio > 1:
                 compressed = gather(cmp_kv, cmp_block_table[b], selected)
-                compressed = pseudo_quantize_hif8_per_tensor_fixed_scale(compressed, scale=1.0)
+                if quantize_cmp_kv:
+                    compressed = pseudo_quantize_hif8_per_tensor_fixed_scale(compressed, scale=cmp_kv_hif8_scale)
                 values = torch.cat((values, compressed))
             scores = (q[token].float() @ values.T) * softmax_scale
             sink = torch.zeros(q.shape[1], device=q.device) if sinks is None else sinks.float()

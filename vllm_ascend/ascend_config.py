@@ -163,10 +163,11 @@ class AscendConfig:
         self.enable_sleep_mode_extra_cleanup = additional_config.get("enable_sleep_mode_extra_cleanup", False)
         self.multistream_dsv4_dsa_overlap = additional_config.get("multistream_dsv4_dsa_overlap", True)
         # Experimental pseudo-quantization of q/kv before DSA attention.
-        # kv only: pseudo-quantize cmp_kv (fp4) before it is written to the
-        # compressed KV cache. q is controlled independently below.
+        # KV only: C4 compressed FP4 before cache writing; packed Triton
+        # C4/pure-SWA KV HiF8 after decoding. Q is controlled independently.
         self.enable_qkv_pseudo_quant = bool(additional_config.get("enable_qkv_pseudo_quant", False))
-        # Pseudo-quantize cmp_kv (fp4) on compress_ratio==128 layers.
+        # C128 compressed FP4 before writing and packed Triton KV HiF8 after
+        # decoding (both compressed and SWA tokens in these layers).
         self.enable_qkv_pseudo_quant_c128 = bool(additional_config.get("enable_qkv_pseudo_quant_c128", False))
         # Pseudo-quantize q (hif8) on compress_ratio==4 layers. Independent of
         # the kv switch so q/kv can be punctured separately.
@@ -189,12 +190,12 @@ class AscendConfig:
         # no clipping).
         self.kv_pseudo_quant_fp4_format = str(additional_config.get("kv_pseudo_quant_fp4_format", "c7"))
         self.enable_prefill_mc2 = bool(additional_config.get("enable_prefill_mc2", False))
-        # Route DSA decode attention through the Triton kernel
+        # Route C4 and pure-SWA decode attention through the Triton kernel
         # (kv_quant_sparse_attn_triton) instead of the ascend-c op.
         self.enable_dsa_triton_decode = bool(
             additional_config.get("enable_dsa_triton_decode", False)
         )
-        # Route DSA prefill attention through the Triton kernel
+        # Route C4 and pure-SWA prefill attention through the Triton kernel
         # (kv_quant_sparse_attn_triton_prefill) instead of the ascend-c op.
         self.enable_dsa_triton_prefill = bool(
             additional_config.get("enable_dsa_triton_prefill", False)
